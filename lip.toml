@@ -1,0 +1,15 @@
+format = 4
+id = "github.com/M-yer/wyvern-mod"
+version = "0.0.5"
+
+[info]
+name = "Wyvern"
+description = "Experimental Vulkan renderer for Minecraft Bedrock on Android with FPS overlay and frame-time logs."
+tags = ["native"]
+logo = "https://projects.1mayer.com/wyvern.webp"
+
+[[variants.""]]
+side = "client"
+platform = "android-arm64"
+preserve = ["mods/Wyvern/config/config.json"]
+assets = [{ type = "mcmod", urls = ["https://github.com/M-yer/wyvern-mod/releases/download/v{{version}}/Wyvern.mcmod"] }]
