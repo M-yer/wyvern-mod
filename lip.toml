@@ -1,6 +1,6 @@
 format = 4
 id = "github.com/M-yer/wyvern-mod"
-version = "0.0.5"
+version = "0.0.6"
 
 [info]
 name = "Wyvern"
