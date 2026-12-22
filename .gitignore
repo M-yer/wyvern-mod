@@ -1,0 +1,12 @@
+codex.log
+agy.log
+AGENTS.md
+*.zip
+build/
+.ndk/
+ndk/
+release/
+agent.log
+__pycache__/
+
+tester-kit/*.levipack

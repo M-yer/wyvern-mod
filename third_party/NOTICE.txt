@@ -1,0 +1,21 @@
+Wyvern GL Turbo shader notices
+
+Snapdragon Game Super Resolution 1 (BSD-3-Clause)
+Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
+See sgsr/LICENSE for the upstream licence, conditions and disclaimer.
+https://github.com/SnapdragonGameStudios/snapdragon-gsr/tree/d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e
+sgsr/v1/include/glsl/sgsr1_shader_mobile.frag is vendored unchanged.
+scripts/embed_shaders.py adapts it to GLES 3.1 and guards divisions.
+
+Arm Accuracy Super Resolution generic library (MIT)
+Copyright © 2023 Advanced Micro Devices, Inc.
+Copyright © 2024-2025 Arm Limited.
+See asr/MIT.txt for the licence and disclaimer.
+https://github.com/arm/accuracy-super-resolution-generic-library/tree/0501f490bd9946a2e1806b5363d7ab8a9a6a5e0a
+include/gpu/fsr2/ffxm_fsr2_{sample,upsample}.h are vendored unchanged.
+asr/spatial.frag binds the upstream five-tap reconstruction and deringing
+kernel for new samples. The embed script adapts its syntax to GLSL ES. It does not implement temporal accumulation.
+
+Both permissive licences allow use in a GPL-3.0 work with these notices
+retained. No vendor endorsement is implied. See the compatibility chart in
+https://www.gnu.org/licenses/quick-guide-gplv3.pdf

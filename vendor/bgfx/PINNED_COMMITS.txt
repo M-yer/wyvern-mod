@@ -1,0 +1,4 @@
+bgfx: https://github.com/bkaradzic/bgfx/commit/eaab1be0799c8e24f1037c23c0a7f52daa2d5e31 (2020-04-27)
+bx:   https://github.com/bkaradzic/bx/commit/39711f53df192ed7bd37ab192226f2d0f4985890 (2020-04-20T01:22:33Z)
+glslang: https://github.com/KhronosGroup/glslang/releases/tag/15.1.0
+         SHA256=4bdcd8cdb330313f0d4deed7be527b0ac1c115ff272e492853a6e98add61b4bc

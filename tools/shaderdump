@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Build a local corpus of intact bgfx blobs, including duplicate permutations."""
+import argparse
+from collections import Counter
+from io import BytesIO
+import mmap
+from pathlib import Path
+import re
+import zipfile
+
+MAGIC = bytes.fromhex("1ada110a00000000")
+BLOB = re.compile(rb"[VF]SH\x05|CSH\x03")
+PASS = re.compile(rb"[\x01-\x7f]\0\0\0[\w/]+\x0e\0\0\0[01]{14}")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+class Reader(BytesIO):
+    def take(self, size):
+        data = self.read(size)
+        require(len(data) == size, f"short record at {self.tell()}")
+        return data
+
+    def number(self, size=2):
+        return int.from_bytes(self.take(size), "little")
+
+    def field(self):
+        return self.take(self.number(4))
+
+
+def material(data):
+    r = Reader(data)
+    require(r.take(8) == MAGIC and r.field() == b"RenderDragon.CompiledMaterialDefinition",
+            "bad material header")
+    require(r.number(8) == 26, "unsupported material version")
+    encoding = r.take(4)
+    if encoding == b"LPMS":
+        # SMPL stores its AES parameters inline, with no authentication tag.
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        cipher = Cipher(algorithms.AES(r.field()), modes.GCM(r.field()[:12]))
+        data = cipher.decryptor().update(r.field())
+        r = Reader(data)
+    else:
+        require(encoding == b"ENON", "unsupported material encoding")
+    require(data.endswith(MAGIC), "missing material trailer")
+    first = PASS.search(data)
+    if not first:
+        require(not BLOB.search(data) and b"ESSL" not in data and data[-10:-8] == b"\0\0",
+                "missing pass table")
+        return
+
+    # Skip the unrelated material parameter table. Parse each pass and permutation
+    # from counts, then cross-check against the independent shader markers.
+    r.seek(first.start() - 2)
+    count = 0
+    for _ in range(r.number()):
+        name = r.field().decode()
+        r.field()  # platform mask
+        r.field()  # fallback
+        if r.number(1):
+            r.take(2)  # default blend mode
+        for _ in range(r.number()):
+            r.field()
+            for _ in range(r.number()):
+                r.field()
+        r.take(4)  # input layout hash
+        for index in range(r.number()):
+            r.take(1)
+            flags, stages = r.number(), r.number()
+            for _ in range(flags):
+                r.field()
+                r.field()
+            blobs = {}
+            for _ in range(stages):
+                stage = r.field().decode()
+                platform = r.field().decode()
+                require(platform.startswith(("ESSL_", "GLSL_")), f"unexpected platform {platform}")
+                r.take(2)
+                for _ in range(r.number()):
+                    r.field()
+                    r.take(4)
+                    for _ in range(2):
+                        if r.number(1):
+                            r.take(1)
+                r.take(8)
+                blob = r.field()
+                # Some fallback passes mark a real FSH payload as Unknown.
+                if stage == "Unknown" and blob.startswith(b"FSH"):
+                    stage = "Fragment"
+                require(BLOB.match(blob) and blob[:1] == stage[0].encode(), f"bad {stage} blob")
+                require(stage not in blobs, "duplicate stage")
+                blobs[stage] = blob
+                count += 1
+            if stages:
+                require(set(blobs) in ({"Vertex", "Fragment"}, {"Compute"}), "incomplete program")
+                for stage in ("Vertex", "Fragment", "Compute"):
+                    if stage in blobs:
+                        yield f"{name}/{index}/{stage}", blobs[stage]
+    require(r.read() == MAGIC and count == len(BLOB.findall(data)), "incomplete material traversal")
+
+
+def builtins(path):
+    # The text blitter and the 1..8 target clears live in the native library
+    # alongside precompiled SPIR-V alternatives and an empty marker.
+    with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for match in BLOB.finditer(data):
+            start = match.start()
+            pos = start + 10
+            for _ in range(int.from_bytes(data[start+8:pos], "little")):
+                pos += data[pos] + 7
+            size = int.from_bytes(data[pos:pos+4], "little")
+            pos += 4
+            if size > len(data) - pos or data[pos:pos+4] == b"\x03\x02#\x07":
+                continue
+            end = pos + size
+            require(data[end] == 0 and b"void main" in data[pos:end], f"bad builtin at {start:x}")
+            yield f"{path.name}/0x{start:x}/{chr(data[start])}SH", data[start:end+1]
+
+
+def assets(path):
+    if path.is_dir():
+        for file in sorted(path.rglob("*.material.bin")):
+            yield str(file.relative_to(path)), file.read_bytes()
+    else:
+        with zipfile.ZipFile(path) as apk:
+            for info in apk.infolist():
+                if info.filename.endswith(".material.bin"):
+                    yield info.filename, apk.read(info)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--materials", type=Path, help="install split APK or extracted directory")
+    parser.add_argument("--library", type=Path, help="libminecraftpe.so")
+    args = parser.parse_args()
+    counts = Counter()
+    with args.output.open("xb") as out:
+        def emit(name, blob):
+            require("\n" not in name, "bad record name")
+            out.write(f"{len(blob)} {name}\n".encode())
+            out.write(blob)
+            counts[chr(blob[0])] += 1
+
+        if args.library:
+            for name, blob in builtins(args.library):
+                emit(name, blob)
+            require(sum(counts.values()), "no builtins")
+            print("native", dict(counts))
+        if args.materials:
+            files = 0
+            before = sum(counts.values())
+            for file, data in assets(args.materials):
+                files += 1
+                try:
+                    for name, blob in material(data):
+                        emit(f"{file}/{name}", blob)
+                except Exception as exc:
+                    raise ValueError(f"{file}: {exc}") from exc
+            found = sum(counts.values()) - before
+            require(found, "no material shaders")
+            print(f"{files} materials, {found} shaders")
+        require(counts, "specify --materials and/or --library")
+        out.write(f"0 {sum(counts.values())}\n".encode())
+        print(f"{sum(counts.values())} shaders", dict(counts))
+
+
+if __name__ == "__main__":
+    main()

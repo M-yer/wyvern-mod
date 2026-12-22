@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Wyvern",
+  "description": "Vulkan renderer settings.",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string", "readOnly": true },
+    "renderer": {
+      "title": "Renderer",
+      "description": "This build uses Vulkan only.",
+      "type": "string", "enum": ["vulkan"], "default": "vulkan", "readOnly": true
+    },
+    "measure": { "title": "Measure frame times", "type": "boolean", "default": false },
+    "uncapFps": {
+      "title": "Uncap FPS",
+      "description": "Renders past the display refresh rate. Uses more battery and heat. Restart to apply.",
+      "type": "boolean", "default": false
+    },
+    "optTerrainMasks": {
+      "title": "Fast terrain layer masks",
+      "description": "Uses a self-calibrated lookup table to compute visible terrain layer masks. Identical appearance; applies live.",
+      "type": "boolean", "default": true
+    },
+    "optMaterialCache": {
+      "title": "Terrain material lookup cache",
+      "description": "Caches repeated terrain material map lookups per frame. Identical appearance; applies live.",
+      "type": "boolean", "default": true
+    },
+    "optChunkSort": {
+      "title": "Fast visible chunk sorting",
+      "description": "Pre-extracts chunk sort keys before sorting to reduce CPU cache misses. Keeps exact order; applies live.",
+      "type": "boolean", "default": true
+    },
+    "optHideParticles": {
+      "title": "Hide particles",
+      "description": "Skips particle render stages to save CPU and GPU work. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "optHideClouds": {
+      "title": "Hide clouds",
+      "description": "Skips cloud rendering to save CPU and GPU work. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "optHideWeather": {
+      "title": "Hide rain and snow",
+      "description": "Skips rain and snow precipitation render stages. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "optHideShadows": {
+      "title": "Hide actor shadows",
+      "description": "Skips entity drop-shadow rendering to save CPU work in mob-heavy scenes. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "optPauseTexAnim": {
+      "title": "Pause animated textures",
+      "description": "Pauses flipbook texture animation updates (water, lava, fire) to eliminate mid-frame texture uploads. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "optEntityCullDist": {
+      "title": "Entity cull distance (blocks, 0 = off)",
+      "description": "Skips rendering distant entities and block entities beyond this distance. 0 disables culling. Applies live.",
+      "type": "integer", "minimum": 0, "maximum": 128, "default": 0
+    },
+    "showFps": {
+      "title": "Show FPS",
+      "description": "Draws an on-screen FPS readout in the top-left corner. Applies live.",
+      "type": "boolean", "default": false
+    },
+    "vulkanStrict": {
+      "title": "Strict Vulkan (no GL fallback)",
+      "description": "Log Vulkan failures and report renderer failure to Minecraft without switching to GL.",
+      "type": "boolean", "default": true
+    },
+    "turboCap": { "title": "GL Turbo FPS cap", "type": "string", "enum": ["off", "30", "45", "60", "display"], "default": "off" },
+    "turboHeat": { "title": "GL Turbo adaptive heat ladder", "type": "boolean", "default": false },
+    "turboUpscale": { "title": "GL Turbo world upscaling", "type": "boolean", "default": false },
+    "turboFoveation": { "title": "GL Turbo Adreno foveation", "type": "boolean", "default": false },
+    "turboInvalidate": { "title": "GL Turbo discard depth/stencil", "type": "boolean", "default": false },
+    "boost": { "title": "Boost", "type": "boolean", "default": true },
+    "renderScale": {
+      "title": "Render scale (%)",
+      "description": "Applies live when moved in-game (game always launches at 100%). Requires Boost.",
+      "type": "integer", "minimum": 50, "maximum": 100, "default": 100
+    },
+    "sharpening": {
+      "title": "Sharpening (%)",
+      "description": "Applies live during GL Turbo world upscaling (<100%). 0 = off (no extra pass). Not applied in Normal GL, Proxy, or Vulkan.",
+      "type": "integer", "minimum": 0, "maximum": 100, "default": 0
+    },
+    "vulkanMaxTier": {
+      "title": "Max Vulkan tier", "type": "integer", "minimum": 1, "maximum": 3, "default": 3
+    },
+    "logFirstCallsPerSlot": {
+      "title": "Proxy calls to log per slot", "type": "integer", "minimum": 0, "maximum": 64, "default": 3
+    },
+    "readFrameItemCount": { "title": "Count proxy frame items", "type": "boolean", "default": false }
+  },
+  "required": ["renderer", "boost", "renderScale", "vulkanMaxTier"]
+}
