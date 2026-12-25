@@ -7,7 +7,7 @@ from pathlib import Path
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
 from elftools.elf.elffile import ELFFile
 
-# Address points and Context::renderFrame landmarks from REPORT-2.
+# Address points and Context::renderFrame landmarks.
 BUILDS = {
     '52': ('52.3', 0x131b50d8, 0x113c0b74),
     '60': ('60.4', 0x13ed1910, 0x11d89a1c),

@@ -18,8 +18,8 @@ constexpr uint32_t vkVersionPatch(uint32_t v) { return v & 0xfffu; }
 
 constexpr uint32_t kMinRequiredVkVersion = makeVkVersion(1, 1, 0);
 // A 1.0 device (e.g. PowerVR GE8320 on Android 9) is accepted only when it exposes VK_KHR_maintenance1,
-// which the backend needs for the negative-height viewport Y flip. See docs in progress.md for the
-// backend/shader_compiler work (enable the extension, target SPIR-V 1.0) that must land first.
+// which the backend needs for the negative-height viewport Y flip. The
+// backend/shader_compiler work (enable the extension, target SPIR-V 1.0) must land first.
 constexpr uint32_t kMinVk10WithMaintenance1 = makeVkVersion(1, 0, 0);
 
 inline std::string formatVkVersion(uint32_t v) {
@@ -59,7 +59,7 @@ struct DeviceProbeInput {
   bool hasExtendedDynamicState = false;
 };
 
-// Capability tiers from docs/SPEC.md:
+// Capability tiers:
 // - Tier 1 (Vulkan 1.1 floor, e.g. Mali-G57 MC2): classic render passes + framebuffers,
 //   classic barriers, descriptor sets, on-disk pipeline cache, no MSAA.
 // - Tier 2 (Vulkan 1.2 or extensions): timeline semaphores, descriptor indexing, imageless framebuffers.

@@ -10,3 +10,9 @@ agent.log
 __pycache__/
 
 tester-kit/*.levipack
+
+# Internal working notes stay local
+BRIEF*.md
+BUGS.md
+progress.md
+CLAUDE.md

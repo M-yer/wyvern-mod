@@ -7,7 +7,7 @@ namespace wyvern::boost {
 // Upscaler backend selector.
 // Bilinear: zero-extra-pass hardware/compositor bilinear upscale (default).
 // Sgsr1: reserved extension point for Snapdragon Game Super Resolution 1 (BSD-3, single-pass spatial).
-//        Not implemented yet per BRIEF.md; interface kept backend-agnostic (GLES / Vulkan 1.1).
+//        Not implemented yet; interface kept backend-agnostic (GLES / Vulkan 1.1).
 enum class UpscaleMode {
   Bilinear = 0,
   Sgsr1 = 1,
