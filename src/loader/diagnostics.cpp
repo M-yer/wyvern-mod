@@ -29,11 +29,16 @@ void FpsStats::sample(uint64_t frames, double elapsed) {
   seconds += elapsed;
 }
 
-std::string FpsStats::summary() const {
-  if (!seconds) return "Waiting for frames";
+std::string FpsStats::summary(bool chinese) const {
+  if (!seconds) return chinese ? "等待帧" : "Waiting for frames";
   char buf[128];
-  std::snprintf(buf, sizeof(buf), "%.1f current, %.1f avg, %.1f min, %.1f max",
-                current, total / seconds, low, high);
+  if (chinese) {
+    std::snprintf(buf, sizeof(buf), "%.1f 当前，%.1f 平均，%.1f 最低，%.1f 最高",
+                  current, total / seconds, low, high);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.1f current, %.1f avg, %.1f min, %.1f max",
+                  current, total / seconds, low, high);
+  }
   return buf;
 }
 
@@ -111,14 +116,14 @@ Device probeDevice() {
 }
 
 std::string saveLog(const std::filesystem::path &dataDir, const std::filesystem::path &downloads,
-                    const Device &device, const status::Snapshot &live, const FpsStats &fps) {
-  if (dataDir.empty()) return "No mod data directory. Log not saved.";
+                    const Device &device, const status::Snapshot &live, const FpsStats &fps, bool chinese) {
+  if (dataDir.empty()) return chinese ? "没有模组数据目录，日志未保存。" : "No mod data directory. Log not saved.";
   // Textures and per-draw bindings come from the render thread; only meaningful in Vulkan mode.
   if (live.mode == RendererMode::Vulkan && !downloads.empty()) texdump::request(downloads.string());
   logFlush();
   std::ifstream log(dataDir / "wyvern.log", std::ios::binary | std::ios::ate);
   const auto size = log.tellg();
-  if (size < 0) return "Cannot read wyvern.log. Log not saved.";
+  if (size < 0) return chinese ? "无法读取 wyvern.log，日志未保存。" : "Cannot read wyvern.log. Log not saved.";
 
   std::ostringstream header;
   header << "Wyvern\nModel: " << device.model << "\nAndroid: " << device.android
@@ -155,6 +160,10 @@ std::string saveLog(const std::filesystem::path &dataDir, const std::filesystem:
         left -= n;
       }
       if (std::fclose(out) == 0 && ok) {
+        if (chinese) {
+          return dir == downloads ? "已保存到下载目录：" + name
+                                  : "下载目录不可用，已保存到 Wyvern 数据目录：" + name;
+        }
         return dir == downloads ? "Saved to Downloads: " + name
                                 : "Downloads unavailable. Saved in Wyvern data: " + name;
       }
@@ -162,7 +171,8 @@ std::string saveLog(const std::filesystem::path &dataDir, const std::filesystem:
       break;
     }
   }
-  return "Could not save log in Downloads or Wyvern data.";
+  return chinese ? "无法在下载目录或 Wyvern 数据目录保存日志。"
+                 : "Could not save log in Downloads or Wyvern data.";
 }
 
 }  // namespace wyvern

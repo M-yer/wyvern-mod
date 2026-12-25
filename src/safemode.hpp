@@ -48,7 +48,7 @@ std::string describeActiveFeatures(const Config &cfg);
 std::string formatLaunchMarker(const LaunchMarker &marker);
 LaunchMarker parseLaunchMarker(std::string_view text);
 std::string formatSafeModeReason(const LaunchMarker &previous);
-std::string formatSafeModeBanner(const SafeModeState &state);
+std::string formatSafeModeBanner(const SafeModeState &state, bool chinese = false);
 
 std::filesystem::path launchMarkerPath(const std::filesystem::path &dataDir);
 std::filesystem::path previousConfigPath(const std::filesystem::path &configPath);
