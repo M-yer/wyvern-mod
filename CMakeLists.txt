@@ -31,6 +31,7 @@ add_library(Wyvern SHARED
   src/main.cpp
   src/menu.cpp
   src/safemode.cpp
+  src/i18n.cpp
   src/opt/game_opt.cpp
   src/turbo/gl.cpp
   src/turbo/world.cpp

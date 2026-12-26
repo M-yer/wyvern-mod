@@ -1,5 +1,6 @@
 #include "menu.hpp"
 #include "boost/render_scale.hpp"
+#include "i18n.hpp"
 #include "loader/fps_overlay.hpp"
 #include "loader/metrics.hpp"
 #include "loader/log.hpp"
@@ -33,14 +34,29 @@ constexpr Mode modes[] = {
     {RendererMode::Gl, "Normal GL"}, {RendererMode::GlTurbo, "GL Turbo"}, {RendererMode::Proxy, "Proxy"},
     {RendererMode::VulkanClear, "Vulkan test pattern"}, {RendererMode::Vulkan, "Vulkan"}};
 
-mm::ConfigNodeV2 row(std::string key, std::string title, Type type, std::string section = "Settings") {
+// snapshot() carries the English tier suffix used in exported logs. Localize
+// only the suffix for the menu, leaving the exported snapshot untouched.
+std::string displayVulkan(std::string text) {
+  if (text == "Unavailable") return i18n::tr("Unavailable");
+  if (const auto pos = text.find(" (active tier "); pos != std::string::npos && text.ends_with(")")) {
+    const auto number = text.substr(pos + 14, text.size() - pos - 15);
+    return text.substr(0, pos) + i18n::tr(" (active tier ") + number + i18n::tr(")");
+  }
+  if (const auto pos = text.find(" (API tier "); pos != std::string::npos && text.ends_with(", inactive)")) {
+    const auto number = text.substr(pos + 11, text.size() - pos - 22);
+    return text.substr(0, pos) + i18n::tr(" (API tier ") + number + i18n::tr(", inactive)");
+  }
+  return text;
+}
+
+mm::ConfigNodeV2 row(std::string key, std::string title, Type type, std::string section = {}) {
   mm::ConfigNodeV2 n;
   n.id = key;
   if (type != Type::Info) n.key = key;
   n.type = type;
   n.category = "main";
   n.title = std::move(title);
-  n.section = std::move(section);
+  n.section = section.empty() ? i18n::tr("Settings") : std::move(section);
   return n;
 }
 
@@ -77,50 +93,54 @@ bool Menu::publish() {
   mm::ConfigSchemaBuilder schema;
   schema.category("main", "Wyvern").defaultCategory("main");
   if (safeMode.active) {
-    schema.node(row("safeModeBanner", formatSafeModeBanner(safeMode), Type::Info, "Safe mode"));
+    schema.node(row("safeModeBanner", formatSafeModeBanner(safeMode, i18n::chinese()), Type::Info,
+                    i18n::tr("Safe mode")));
     if (safeMode.canRestore) {
-      auto restore = row("restorePrevious", "Restore previous settings", Type::Button, "Safe mode");
-      restore.description = "Restores the settings saved before safe mode. Restart Minecraft to apply.";
+      auto restore = row("restorePrevious", i18n::tr("Restore previous settings"), Type::Button,
+                         i18n::tr("Safe mode"));
+      restore.description = i18n::tr("Restores the settings saved before safe mode. Restart Minecraft to apply.");
       schema.node(std::move(restore));
     }
   }
-  schema.node(row("renderer", "Renderer: Vulkan", Type::Info));
+  schema.node(row("renderer", i18n::tr("Renderer: Vulkan"), Type::Info));
 
   for (const auto &t : menuToggles()) {
     const std::string_view k(t.key);
     const bool isOpt = k.starts_with("opt");
-    auto n = row(t.key, t.title, Type::Toggle, isOpt ? "Optimizations" : "Settings");
+    auto n = row(t.key, i18n::tr(t.title), Type::Toggle,
+                 isOpt ? i18n::tr("Optimizations") : i18n::tr("Settings"));
     if (k == "showFps") {
-      n.description = "Draws an on-screen FPS readout in the top-left corner. Applies live.";
+      n.description = i18n::tr("Draws an on-screen FPS readout in the top-left corner. Applies live.");
     } else if (k == "vulkanStrict") {
-      n.description = "Log Vulkan failures and report renderer failure to Minecraft without switching to GL. Restart to apply.";
+      n.description = i18n::tr("Log Vulkan failures and report renderer failure to Minecraft without switching to GL. Restart to apply.");
     } else if (k == "uncapFps") {
-      n.description = "Renders past the display refresh rate. Uses more battery and heat. Restart to apply.";
+      n.description = i18n::tr("Renders past the display refresh rate. Uses more battery and heat. Restart to apply.");
     } else if (k == "optTerrainMasks") {
-      n.description = "Uses a self-calibrated lookup table for terrain layer masks. Identical appearance; applies live.";
+      n.description = i18n::tr("Uses a self-calibrated lookup table for terrain layer masks. Identical appearance; applies live.");
     } else if (k == "optMaterialCache") {
-      n.description = "Caches repeated terrain material map lookups. Identical appearance; applies live.";
+      n.description = i18n::tr("Caches repeated terrain material map lookups. Identical appearance; applies live.");
     } else if (k == "optChunkSort") {
-      n.description = "Pre-extracts chunk sort keys before sorting to cut CPU cache misses. Applies live.";
+      n.description = i18n::tr("Pre-extracts chunk sort keys before sorting to cut CPU cache misses. Applies live.");
     } else if (k == "optHideParticles") {
-      n.description = "Skips particle render stages to save CPU and GPU work. Applies live.";
+      n.description = i18n::tr("Skips particle render stages to save CPU and GPU work. Applies live.");
     } else if (k == "optHideClouds") {
-      n.description = "Skips cloud rendering. Applies live.";
+      n.description = i18n::tr("Skips cloud rendering. Applies live.");
     } else if (k == "optHideWeather") {
-      n.description = "Skips rain and snow precipitation stages. Applies live.";
+      n.description = i18n::tr("Skips rain and snow precipitation stages. Applies live.");
     } else if (k == "optHideShadows") {
-      n.description = "Skips entity drop-shadow rendering. Applies live.";
+      n.description = i18n::tr("Skips entity drop-shadow rendering. Applies live.");
     } else if (k == "optPauseTexAnim") {
-      n.description = "Pauses animated block texture uploads (water, lava, fire). Applies live.";
+      n.description = i18n::tr("Pauses animated block texture uploads (water, lava, fire). Applies live.");
     }
     n.defaultValue = Config{}.*t.field ? "true" : "false";
     n.currentValue = pending.*t.field ? "true" : "false";
     n.hasCurrentValue = true;
     schema.node(std::move(n));
   }
-  auto slider = [&](const char *key, const char *title, int value, int initial, int min, int max,
-                    const char *section = "Settings") {
-    auto n = row(key, title, Type::SliderInt, section);
+  auto slider = [&](const char *key, std::string title, int value, int initial, int min, int max,
+                    const char *section = nullptr) {
+    auto n = row(key, std::move(title), Type::SliderInt,
+                 i18n::tr(section ? section : "Settings"));
     n.defaultValue = std::to_string(initial);
     n.currentValue = std::to_string(value);
     n.hasCurrentValue = true;
@@ -129,26 +149,28 @@ bool Menu::publish() {
     n.step = "1";
     return n;
   };
-  auto cull = slider("optEntityCullDist", "Entity cull distance", pending.optEntityCullDist, 0, 0, 128,
+  auto cull = slider("optEntityCullDist", i18n::tr("Entity cull distance"), pending.optEntityCullDist, 0, 0, 128,
                      "Optimizations");
-  cull.unit = " blocks";
-  cull.description = "Skips rendering distant entities and block entities beyond this distance (0 = off). Applies live.";
+  cull.unit = i18n::tr(" blocks");
+  cull.description = i18n::tr("Skips rendering distant entities and block entities beyond this distance (0 = off). Applies live.");
   schema.node(std::move(cull));
-  auto scale = slider("renderScale", "Render scale", pending.renderScale, 100, 50, 100);
+  auto scale = slider("renderScale", i18n::tr("Render scale"), pending.renderScale, 100, 50, 100);
   scale.unit = "%";
-  scale.description = "Applies live when moved in a world (game always starts at 100%). Requires Boost.";
+  scale.description = i18n::tr("Applies live when moved in a world (game always starts at 100%). Requires Boost.");
   schema.node(std::move(scale));
-  schema.node(slider("vulkanMaxTier", "Max Vulkan tier", pending.vulkanMaxTier, 3, 1, 3));
+  schema.node(slider("vulkanMaxTier", i18n::tr("Max Vulkan tier"), pending.vulkanMaxTier, 3, 1, 3));
 
   const auto live = snapshot();
+  const bool chinese = i18n::chinese();
   for (const auto &option : modes) {
     if (option.mode == live.mode)
-      schema.node(row("active", std::string("Active renderer: ") + option.label, Type::Info, "Live status"));
+      schema.node(row("active", i18n::tr("Active renderer: ") + i18n::tr(option.label), Type::Info,
+                      i18n::tr("Live status")));
   }
-  schema.node(row("gpu", "GPU: " + live.gpu, Type::Info, "Live status"));
-  schema.node(row("vk", "Vulkan: " + live.vulkan, Type::Info, "Live status"));
-  schema.node(row("fps", "FPS: " + fps.summary(), Type::Info, "Live status"));
-  schema.node(row("measurement", metrics::summary(true), Type::Info, "Live status"));
+  schema.node(row("gpu", i18n::tr("GPU: ") + i18n::tr(live.gpu), Type::Info, i18n::tr("Live status")));
+  schema.node(row("vk", i18n::tr("Vulkan: ") + displayVulkan(live.vulkan), Type::Info, i18n::tr("Live status")));
+  schema.node(row("fps", i18n::tr("FPS: ") + fps.summary(chinese), Type::Info, i18n::tr("Live status")));
+  schema.node(row("measurement", metrics::summary(true, chinese), Type::Info, i18n::tr("Live status")));
   // Long compiler errors can exceed V2's title limit. Keep the full text in the export.
   auto error = live.error;
   if (error.size() > 300) {
@@ -157,11 +179,12 @@ bool Menu::publish() {
     error.resize(end);
     error += "…";
   }
-  schema.node(row("error", "Last error: " + (error.empty() ? "None" : error), Type::Info, "Live status"));
-  auto save = row("saveLog", "Save log to Downloads", Type::Button, "Diagnostics");
+  schema.node(row("error", i18n::tr("Last error: ") + (error.empty() ? i18n::tr("None") : error), Type::Info,
+                  i18n::tr("Live status")));
+  auto save = row("saveLog", i18n::tr("Save log to Downloads"), Type::Button, i18n::tr("Diagnostics"));
   save.disabled = exportPending;
   schema.node(std::move(save));
-  if (!message.empty()) schema.node(row("result", message, Type::Info, "Diagnostics"));
+  if (!message.empty()) schema.node(row("result", message, Type::Info, i18n::tr("Diagnostics")));
   return mm::setConfigSchemaJson(id, schema.toJson());
 }
 
@@ -171,7 +194,7 @@ void Menu::change(std::string_view key, std::string_view value) {
   if (key == "saveLog") {
     if (exportPending) return;
     exportPending = true;
-    message = "Saving log…";
+    message = i18n::tr("Saving log…");
     wake.notify_one();
   } else if (key == "restorePrevious") {
     Config restored;
@@ -181,10 +204,10 @@ void Menu::change(std::string_view key, std::string_view value) {
       opt::applyConfig(restored);
       safeMode.canRestore = false;
       safeMode.restored = true;
-      message = "Previous settings restored. Restart Minecraft to apply.";
+      message = i18n::tr("Previous settings restored. Restart Minecraft to apply.");
       logInfo("safemode: restored previous settings from config/previous.json");
     } else {
-      message = "Could not restore previous settings.";
+      message = i18n::tr("Could not restore previous settings.");
       logWarn("safemode: failed to restore previous settings");
     }
   } else {
@@ -235,7 +258,7 @@ void Menu::run() {
     if (exportPending) {
       auto live = snapshot();
       lock.unlock();
-      auto result = saveLog(dataDir, downloads, device, live, fps);
+      auto result = saveLog(dataDir, downloads, device, live, fps, i18n::chinese());
       lock.lock();
       if (!running) break;
       message = std::move(result);
@@ -261,7 +284,7 @@ bool Menu::start(const std::string &modId, const Config &startup, const std::fil
   exportPending = false;
   message.clear();
   if (!mm::ModuleBuilder(id, "Wyvern")
-           .modId(modId).description("Renderer, Boost and diagnostics")
+           .modId(modId).description(i18n::tr("Renderer, Boost and diagnostics"))
            .defaultEnabled(true).hideInHudEditor()
            .onConfigChanged([this](std::string_view, std::string_view key, std::string_view value) {
              change(key, value);

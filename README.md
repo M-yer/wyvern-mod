@@ -15,6 +15,11 @@ Test builds are marked as pre-releases. Supported game: 1.26.70 / 1.26.71.
 
 More: https://projects.1mayer.com/minecraft/wyvern
 
+## Language
+
+The Mod Menu follows the Android system language: Simplified Chinese on Chinese locales and
+English otherwise. `WYVERN_UI_LANG` (`zh` / `en`) overrides the detection; the host tests use it.
+
 ## Build from source
 
 Needs the Android NDK r28c, CMake 3.22+, Ninja and Python 3. The first build downloads its

@@ -15,7 +15,7 @@ void present(int64_t at = now());
 void gpu(int64_t elapsed, Source source);
 void thermal(int status, float headroom, int batteryTenths);
 void chunks(int distance);
-std::string summary(bool compact = false);
+std::string summary(bool compact = false, bool chinese = false);
 
 struct Submit {
   int64_t start;

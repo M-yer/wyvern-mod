@@ -32,7 +32,7 @@ PL_INC=vendor/preloader-android/include
 [[ -d "$PL_INC" ]] || { echo "Run scripts/build.sh first (fetches preloader-android headers)" >&2; exit 1; }
 MENU_FLAGS=("${FLAGS[@]}" -pthread -Isrc -I"$PL_INC")
 MENU_OBJECTS=()
-for source in src/menu.cpp src/safemode.cpp src/opt/game_opt.cpp src/loader/{diagnostics,fps_overlay,config,log,metrics}.cpp src/boost/{boost_config,boost_log,render_scale}.cpp; do
+for source in src/menu.cpp src/safemode.cpp src/i18n.cpp src/opt/game_opt.cpp src/loader/{diagnostics,fps_overlay,config,log,metrics}.cpp src/boost/{boost_config,boost_log,render_scale}.cpp; do
   object="scripts/.build/menu-$(basename "$source").o"
   "$CXX_BIN" "${MENU_FLAGS[@]}" -c "$source" -o "$object"
   MENU_OBJECTS+=("$object")
@@ -44,7 +44,7 @@ done
 python3 tests/menu_schema.py
 
 LIVE_OBJECTS=()
-for source in src/menu.cpp src/safemode.cpp src/opt/game_opt.cpp src/loader/{diagnostics,fps_overlay,config,log,metrics}.cpp src/boost/{boost_config,boost_log,boost_init}.cpp; do
+for source in src/menu.cpp src/safemode.cpp src/i18n.cpp src/opt/game_opt.cpp src/loader/{diagnostics,fps_overlay,config,log,metrics}.cpp src/boost/{boost_config,boost_log,boost_init}.cpp; do
   object="scripts/.build/live-$(basename "$source").o"
   "$CXX_BIN" "${MENU_FLAGS[@]}" -c "$source" -o "$object"
   LIVE_OBJECTS+=("$object")
@@ -73,6 +73,14 @@ scripts/.build/uniform_layout_test
 
 "$CXX_BIN" "${FLAGS[@]}" -Isrc tests/opt_test.cpp -o scripts/.build/opt_test
 scripts/.build/opt_test
+
+"$CXX_BIN" "${FLAGS[@]}" -pthread -Isrc \
+  tests/i18n_test.cpp src/i18n.cpp src/safemode.cpp src/loader/config.cpp src/loader/log.cpp \
+  src/loader/diagnostics.cpp src/loader/metrics.cpp src/boost/boost_config.cpp \
+  -o scripts/.build/i18n_test
+scripts/.build/i18n_test
+WYVERN_UI_LANG=zh scripts/.build/i18n_test
+python3 tests/i18n_coverage.py
 
 # With NDK Vulkan headers, also run the actual renderer on a host ICD.
 if [[ -n "${NDK:-}" ]]; then

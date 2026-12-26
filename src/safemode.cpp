@@ -182,13 +182,32 @@ std::string formatSafeModeReason(const LaunchMarker &previous) {
   return "previous launch did not start cleanly";
 }
 
-std::string formatSafeModeBanner(const SafeModeState &state) {
+std::string formatSafeModeBanner(const SafeModeState &state, bool chinese) {
   if (state.restored) {
-    return "Previous settings restored. Restart Minecraft to apply.";
+    return chinese ? "已恢复上一次的设置。重启 Minecraft 后生效。"
+                   : "Previous settings restored. Restart Minecraft to apply.";
   }
   const std::string reason = state.reason.empty() ? "unknown reason" : state.reason;
   // Older launch markers may name renderers that are no longer selectable.
   const auto summary = reason.substr(0, reason.find("; active:"));
+  if (chinese) {
+    std::string reasonText;
+    if (summary.empty() || summary == "unknown reason") {
+      reasonText = "未知原因";
+    } else if (summary.starts_with("previous launch did not start cleanly")) {
+      reasonText = "上次启动未正常完成";
+    } else if (summary.starts_with("FPS 0 for ")) {
+      const auto count = summary.substr(10);
+      const auto end = count.find('s');
+      reasonText = "FPS 持续为 0 达 " + (end == std::string::npos ? count : count.substr(0, end)) + " 秒";
+    } else {
+      reasonText = summary;
+    }
+    return std::string(state.watchdogTriggered
+                           ? "安全模式：看门狗已停用启用中的功能，设置已重置（"
+                           : "安全模式：上次启动失败，设置已重置（") +
+           reasonText + "）";
+  }
   if (state.watchdogTriggered) {
     return "Safe mode: watchdog disabled active features, settings reset (" + summary + ")";
   }
