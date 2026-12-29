@@ -1076,7 +1076,8 @@ void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }
     CHECK(px[0] == 255 && px[1] == 0 && px[8] == 0 && px[9] == 255);
   }
 
-  // 9. Vertex-shader texture sampling activates VERTEX_SHADER_BIT in offscreen pass dependencies.
+  // 9. A vertex shader sampling a render target adds explicit barriers, never a pass dependency
+  //    that makes later vertex work wait (pipelines stay compatible when this starts mid-game).
   shader(104, ShaderStage::Vertex, R"(#version 310 es
 uniform sampler2D s_vtex;
 out vec4 v_col;
@@ -1107,10 +1108,14 @@ void main() { gl_FragColor = v_col; }
     v[1].draws = &vdraw; v[1].numDraws = 1;
     renderPassAudit.reset();
     submit(v, 2);
-    CHECK(renderPassAudit.allCommandsDeps == 0 && renderPassAudit.vertexDeps > 0);
+    CHECK(renderPassAudit.allCommandsDeps == 0 && renderPassAudit.vertexDeps == 0);
+    CHECK(renderPassAudit.vertexBarriers == 2);  // once when first seen, once after FBO 103's pass
     uint8_t px[64]{};
     ctx->readTexture({107}, px, 0);
     CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255);
+    renderPassAudit.reset();
+    submit(v, 2);
+    CHECK(renderPassAudit.vertexBarriers == 1);
   }
 
   for (uint16_t fb : {uint16_t(100), uint16_t(103), uint16_t(105), uint16_t(107)})
@@ -1488,6 +1493,101 @@ void main() {
   std::puts("[PASS] non-fatal shader/program failures keep rendering; custom #ifdef + array/matrix/struct varyings render green");
 }
 
+// The old-Mali workarounds, forced on for the desktop driver.
+static void armQuirks() {
+  shader(100, ShaderStage::Vertex, R"(#version 310 es
+void main() {
+  vec2 pos[3] = vec2[3](vec2(-1,-1), vec2(3,-1), vec2(-1,3));
+  gl_Position = vec4(pos[gl_VertexID], 0.0, 1.0);
+}
+)");
+  shader(101, ShaderStage::Fragment, R"(#version 310 es
+void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }
+)");
+  ctx->createProgram({100}, {100}, {101});
+  texture(100, 67, 4, 1, 1, false, nullptr, 0x3000);  // asks for MSAA 4x
+  texture(103);
+  texture(104, 87, 4, 1, 1, false, nullptr, 0x9000);  // write-only D24S8
+  texture(105);
+  texture(106);
+  bgfx::Attachment ms{};
+  ms.handle = {100};
+  ctx->createFrameBuffer({100}, 1, &ms);
+  bgfx::Attachment att[2]{};
+  att[0].handle = {103};
+  att[1].handle = {104};
+  ctx->createFrameBuffer({103}, 2, att);
+
+  WyvernDrawCall draw{};
+  draw.program = 100;
+  draw.numVertices = 3;
+  draw.numInstances = 1;
+  draw.stateFlags = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A;
+  uint8_t px[64]{};
+
+  WyvernViewPass v{};
+  v.fbh = 100;
+  v.clearFlags = 1;
+  v.draws = &draw;
+  v.numDraws = 1;
+  renderPassAudit.reset();
+  submit(&v);
+  ctx->readTexture({100}, px, 0);
+  CHECK(px[0] == 0 && px[1] == 255);
+
+  // Depth clear with unused stencil: both CLEAR.
+  draw.stateFlags |= BGFX_STATE_WRITE_Z | BGFX_STATE_DEPTH_TEST_LESS;
+  v.fbh = 103;
+  v.clearFlags = 3;
+  v.clearDepth = 1.0f;
+  renderPassAudit.reset();
+  submit(&v);
+  CHECK(renderPassAudit.depthLoadClear == 1 && renderPassAudit.stencilLoadClear == 1);
+
+  // Depth carried across a split with unused stencil: both LOAD.
+  WyvernBlit split{105, 106, 0, 0, 0, 0, 0, 0, 4, 4, 1, 0, 0};
+  WyvernViewPass three[3]{v, {}, v};
+  three[1].blits = &split;
+  three[1].numBlits = 1;
+  three[2].clearFlags = 0;
+  renderPassAudit.reset();
+  submit(three, 3);
+  CHECK(renderPassAudit.depthLoadLoad == 1 && renderPassAudit.stencilLoadLoad == 1);
+  CHECK(renderPassAudit.depthLoadClear == 1 && renderPassAudit.stencilLoadClear == 1);
+
+  // Stencil without a depth test gets the always-pass depth test and still masks correctly.
+  WyvernDrawCall stencil[2] = {draw, draw};
+  stencil[0].stateFlags = stencil[1].stateFlags = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A;
+  const uint32_t common = BGFX_STENCIL_FUNC_REF(1) | BGFX_STENCIL_FUNC_RMASK(0xff) |
+                          BGFX_STENCIL_OP_FAIL_S_KEEP | BGFX_STENCIL_OP_FAIL_Z_KEEP;
+  stencil[0].stencil = common | BGFX_STENCIL_TEST_ALWAYS | BGFX_STENCIL_OP_PASS_Z_REPLACE;
+  stencil[0].hasScissor = true;
+  stencil[0].scissor[2] = 2;
+  stencil[0].scissor[3] = 4;
+  stencil[1].stencil = common | BGFX_STENCIL_TEST_EQUAL | BGFX_STENCIL_OP_PASS_Z_KEEP;
+  WyvernViewPass s{};
+  s.fbh = 103;
+  s.clearFlags = 7;
+  s.clearColor[0] = s.clearColor[1] = 0.0f;
+  s.clearColor[2] = s.clearColor[3] = 1.0f;
+  s.clearDepth = 1.0f;
+  s.draws = stencil;
+  s.numDraws = 2;  // mark the left half, then paint only where marked
+  renderPassAudit.reset();
+  submit(&s);
+  CHECK(renderPassAudit.stencilDiscardWorkarounds == 2);
+  ctx->readTexture({103}, px, 0);
+  CHECK(px[0] == 0 && px[1] == 255 && px[8] == 0 && px[9] == 0 && px[10] == 255);
+
+  ctx->destroyFrameBuffer({100});
+  ctx->destroyFrameBuffer({103});
+  for (uint16_t t : {100, 103, 104, 105, 106}) ctx->destroyTexture({t});
+  ctx->destroyProgram({100});
+  ctx->destroyShader({100});
+  ctx->destroyShader({101});
+  std::puts("[PASS] forced Arm quirks: matching depth/stencil load ops, stencil workaround");
+}
+
 static void rangeAllocator() {
   wyvern::vk::RangeAllocator r(1024);
   VkDeviceSize a = 0, b = 0, c = 0, d = 0;
@@ -1502,6 +1602,144 @@ static void rangeAllocator() {
   r.release(c, 156);  // joins both neighbours
   CHECK(r.empty() && r.allocate(1024, 1, a) && a == 0);
   std::puts("[PASS] range allocator aligns, reuses gaps and joins freed neighbours");
+}
+
+// Whole updates of a buffer the GPU may still read go to its spare, never through a staging copy. Every frame
+// keeps its own target, checked at the end. lavapipe's submit blocks until the frame before last is done, so
+// two pending frames cannot be produced here.
+static void inFlightWholeBufferUpdates() {
+  shader(92, ShaderStage::Vertex, R"(#version 310 es
+in vec2 a_position;
+void main() { gl_Position = vec4(a_position, 0., 1.); }
+)");
+  shader(93, ShaderStage::Fragment, R"(#version 310 es
+void main() { gl_FragColor = vec4(0., 1., 0., 1.); }
+)");
+  ctx->createProgram({92}, {92}, {93});
+  constexpr uint16_t kFrames = 12;
+  float cover[] = {-1, -1, 3, -1, -1, 3};
+  float outside[] = {4, 4, 5, 4, 4, 5};
+  ctx->createDynamicVertexBuffer({92}, sizeof(cover), 0);  // drawn every other frame
+  ctx->createDynamicVertexBuffer({93}, sizeof(cover), 0);  // drawn every frame
+  for (uint16_t i = 0; i < kFrames; ++i) {
+    texture(200 + i, 67, 64);
+    bgfx::Attachment att{};
+    att.handle = {uint16_t(200 + i)};
+    ctx->createFrameBuffer({uint16_t(200 + i)}, 1, &att);
+  }
+  WyvernDrawCall draws[2]{};
+  for (auto &d : draws) {
+    d.program = 92;
+    d.numVertices = 3;
+    d.stateFlags = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A;
+    d.streamMask = 1;
+    d.streams[0].layoutHandle = 20;
+  }
+  draws[0].streams[0].vertexBuffer = 93;
+  draws[1].streams[0].vertexBuffer = 92;
+  auto covers = [](unsigned i) { return i % 4 < 2; };
+  // A costly pass into another target keeps each frame in flight during the next updates. The discard stops
+  // lavapipe from skipping the overdraw.
+  shader(94, ShaderStage::Fragment, R"(#version 310 es
+void main() {
+  float a = gl_FragCoord.x;
+  for (int i = 0; i < 64; ++i) a = fract(a * 1.37 + 0.1);
+  if (a > 2.0) discard;
+  gl_FragColor = vec4(a);
+}
+)");
+  ctx->createProgram({94}, {92}, {94});
+  bgfx::Memory still{reinterpret_cast<uint8_t *>(cover), sizeof(cover)};
+  ctx->createVertexBuffer({94}, &still, BGFX_INVALID_HANDLE, 0);
+  texture(212, 67, 256);
+  bgfx::Attachment ballastAtt{};
+  ballastAtt.handle = {212};
+  ctx->createFrameBuffer({212}, 1, &ballastAtt);
+  WyvernDrawCall ballast = draws[0];
+  ballast.streams[0].vertexBuffer = 94;
+  ballast.program = 94;
+  ballast.numInstances = 100;
+  wyvern_vk_take_draw_stats(ctx);
+  for (uint16_t i = 0; i < kFrames; ++i) {
+    bgfx::Memory mem{reinterpret_cast<uint8_t *>(covers(i) ? cover : outside), sizeof(cover)};
+    ctx->updateDynamicVertexBuffer({93}, 0, mem.size, &mem);
+    if (i % 2 == 0) ctx->updateDynamicVertexBuffer({92}, 0, mem.size, &mem);
+    draws[0].numInstances = draws[1].numInstances = 1;
+    WyvernViewPass views[2]{};
+    views[0].fbh = 212;
+    views[0].rect[2] = views[0].rect[3] = 256;
+    views[0].draws = &ballast;
+    views[0].numDraws = 1;
+    auto &v = views[1];
+    v.fbh = 200 + i;
+    v.rect[2] = v.rect[3] = 64;
+    v.clearFlags = 1;
+    v.clearColor[0] = v.clearColor[3] = 1;
+    v.clearColor[1] = v.clearColor[2] = 0;
+    v.draws = draws;
+    v.numDraws = i % 2 ? 1 : 2;
+    unsigned executed = 0;
+    CHECK(wyvern_vk_submit_views(ctx, views, 2, false, nullptr, &executed) && executed == v.numDraws + 1);
+  }
+  const auto st = wyvern_vk_take_draw_stats(ctx);
+  CHECK(st.bufStaged == 0 && st.bufWaits == 0 && st.syncWaits == 0);
+  std::vector<uint8_t> px(64 * 64 * 4);
+  for (uint16_t i = 0; i < kFrames; ++i) {
+    ctx->readTexture({uint16_t(200 + i)}, px.data(), 0);
+    // Buffer 93 alone decides odd frames; on even frames both hold the same triangle.
+    for (size_t p = 0; p < px.size(); p += 4)
+      CHECK(covers(i) ? (px[p] == 0 && px[p + 1] == 255) : (px[p] == 255 && px[p + 1] == 0));
+  }
+  ctx->destroyVertexBuffer({94});
+  ctx->destroyProgram({94});
+  ctx->destroyShader({94});
+  ctx->destroyFrameBuffer({212});
+  ctx->destroyTexture({212});
+  ctx->destroyDynamicVertexBuffer({92});
+  ctx->destroyDynamicVertexBuffer({93});
+  for (uint16_t i = 0; i < kFrames; ++i) {
+    ctx->destroyFrameBuffer({uint16_t(200 + i)});
+    ctx->destroyTexture({uint16_t(200 + i)});
+  }
+  ctx->destroyProgram({92});
+  ctx->destroyShader({92});
+  ctx->destroyShader({93});
+  std::puts("[PASS] whole buffer updates in flight use the spare: no staging copy, every frame keeps its pixels");
+}
+
+// A world load fills the staging ring and then queues many small textures: they must not drain the GPU.
+static void manySmallOverflowUploads() {
+  constexpr uint16_t first = 300, count = 300, big = 299, kSize = 1024;
+  std::vector<uint8_t> pixels(size_t(kSize) * kSize * 4, 7);
+  texture(big, 67, kSize);
+  for (uint16_t i = 0; i < count; ++i) texture(first + i);
+  submit(nullptr, 0);
+  wyvern_vk_take_draw_stats(ctx);
+  bgfx::Memory whole{pixels.data(), uint32_t(pixels.size())};
+  for (int i = 0; i < 2; ++i) ctx->updateTexture({big}, 0, 0, {0, 0, kSize, kSize}, 0, 1, kSize * 4, &whole);
+  auto fill = [](uint16_t i, uint8_t frame) {
+    uint8_t px[64];
+    for (unsigned p = 0; p < 64; p += 4) {
+      px[p] = uint8_t(i), px[p + 1] = uint8_t(i >> 8), px[p + 2] = frame, px[p + 3] = 255;
+    }
+    bgfx::Memory mem{px, sizeof(px)};
+    ctx->updateTexture({uint16_t(first + i)}, 0, 0, {0, 0, 4, 4}, 0, 1, 16, &mem);
+  };
+  for (uint16_t i = 0; i < count; ++i) fill(i, 1);
+  CHECK(wyvern_vk_take_draw_stats(ctx).syncWaits == 0);
+  submit(nullptr, 0);
+  for (uint16_t i = 0; i < count; i += 2) fill(i, 2);  // the first frame may still be copying
+  submit(nullptr, 0);
+  submit(nullptr, 0);
+  for (uint16_t i = 0; i < count; ++i) {
+    uint8_t px[64]{};
+    ctx->readTexture({uint16_t(first + i)}, px, 0);
+    for (unsigned p = 0; p < 64; p += 4)
+      CHECK(px[p] == uint8_t(i) && px[p + 1] == uint8_t(i >> 8) && px[p + 2] == (i % 2 ? 1 : 2));
+    ctx->destroyTexture({uint16_t(first + i)});
+  }
+  ctx->destroyTexture({big});
+  std::puts("[PASS] hundreds of overflow uploads queue without a GPU wait and keep their contents");
 }
 
 // Drivers may allow only 4096 live VkDeviceMemory objects; a world with a big add-on needs more resources.
@@ -1566,11 +1804,18 @@ int main() {
   batchingAndAsyncUploads();
   uploadBurstResizeAndCacheSpread();
   inFlightPartialBufferUpdates();
+  inFlightWholeBufferUpdates();
+  manySmallOverflowUploads();
   dynamicUboPersistentDescAndUniformCache();
   renderPassLoadStoreAndDeps();
   badInputsAreSkipped();
   nonFatalShaderFailureAndCustomVaryings();
   manyResourcesShareMemory();
   CHECK(timed > 0);
+  wyvern_vk_destroy(ctx);
+  caps.forceArmQuirks = true;
+  ctx = wyvern_vk_create(nullptr, &caps);
+  CHECK(ctx);
+  armQuirks();
   wyvern_vk_destroy(ctx);
 }

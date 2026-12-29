@@ -8,6 +8,7 @@ namespace wyvern::boost {
 int turboScale();
 int turboSharpening();
 void paceTurbo();
+int thermalStatus();  // AThermalStatus, or -1 when unknown
 
 // Starts Android performance & thermal management:
 //   - APerformanceHint session for main + render threads (optional, API 31+)

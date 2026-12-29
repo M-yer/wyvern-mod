@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds scripts/.build/libWyvern.so (arm64) and release/Wyvern-v0.0.13-26.70-arm64.levipack.
+# Builds scripts/.build/libWyvern.so (arm64) and release/Wyvern-v0.0.14-26.70-arm64.levipack.
 # Requires Android NDK r28c: set NDK=/path/to/android-ndk-r28c.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,6 +42,6 @@ cmake -S . -B scripts/.build -G Ninja \
   "${EXTRA_CMAKE[@]}" \
   "$@"
 cmake --build scripts/.build --target Wyvern wyvern_vk_selftest --parallel "${JOBS:-1}"
-pack=release/Wyvern-v0.0.13-26.70-arm64.levipack
+pack=release/Wyvern-v0.0.14-26.70-arm64.levipack
 python3 scripts/package.py scripts/.build/libWyvern.so manifest.json "$pack"
 python3 scripts/tester_kit.py "$pack"

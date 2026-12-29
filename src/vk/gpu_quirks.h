@@ -1,6 +1,6 @@
 #pragma once
 
-#include "vk/device_policy.h"
+#include "device_policy.h"
 
 #include <string>
 

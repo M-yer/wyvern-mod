@@ -26,6 +26,7 @@
 #include "descriptors.h"
 #include "uniform_layout.h"
 #include "buffer_copy_barriers.h"
+#include "gpu_quirks.h"
 #include "memory_pool.h"
 
 #include <dlfcn.h>
@@ -57,7 +58,7 @@ constexpr uint32_t kMaxVsSamplers = 8;
 constexpr uint32_t kMaxFsSamplers = 16;
 constexpr VkDeviceSize kFrameUboCapacity = 2u * 1024u * 1024u;  // 2 MiB per frame in flight
 constexpr VkDeviceSize kStagingRingCapacity = 8u * 1024u * 1024u;  // 8 MiB persistent texture staging ring
-constexpr size_t kMaxOverflowBuffers = 64;
+constexpr size_t kMaxOverflowBuffers = 512;  // small ones share memory blocks
 constexpr VkDeviceSize kMaxOverflowBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxDescriptorSetsPerFrame = 2048;
 constexpr uint32_t kDescCacheCapacity = 2048;  // power of 2, open-addressed persistent per-frame-slot descriptor cache
@@ -454,6 +455,7 @@ struct ProgramResource {
   bgfx::ShaderHandle fsh = BGFX_INVALID_HANDLE;
   bool valid = false;
   bool hasNonUboBindings = false;
+  bool vertexSamples = false;
   VkPipelineLayout layout{};
   VkDescriptorSetLayout set{};
   VkPipeline compute{};
@@ -494,6 +496,7 @@ struct TextureResource {
   bool isDepth = false;
   bool depthValid = false;
   bool stencilValid = false;
+  bool vertexSampled = false;
   bool external = false;
   uintptr_t externalPtr = 0;
 };
@@ -1229,6 +1232,8 @@ public:
     caps_.activeTier = tierFlags.tier;
     caps_.useClassicRenderPass = tierFlags.classicRenderPass;
     caps_.usePipelineCache = tierFlags.pipelineCache;
+    quirks_ = caps.forceArmQuirks ? gpuQuirksFor(kVendorArm, 0)
+                                  : gpuQuirksFor(best.props.vendorID, best.props.driverVersion);
     caps_.disableMsaa = tierFlags.disableMsaa && caps.disableMsaa;
     caps_.useTimelineSemaphore = tierFlags.timelineSemaphore;
     caps_.useDescriptorIndexing = tierFlags.descriptorIndexing;
@@ -2222,6 +2227,12 @@ public:
           ds->stencilValid = false;
       }
     }
+    if (quirks_.sameDepthStencilLoadOp) {
+      // LOAD wins over CLEAR: clears are only folded when the op stays CLEAR, else they are recorded in the pass.
+      for (auto &p : passPlans_)
+        if (p.depthLoad != p.stencilLoad)
+          p.depthLoad = p.stencilLoad = (p.depthLoad == kLoadLoad || p.stencilLoad == kLoadLoad) ? kLoadLoad : kLoadClear;
+    }
   }
 
   bool submitViews(const WyvernViewPass *views,
@@ -2239,7 +2250,9 @@ public:
 
     pollTiming();
     FrameSync &fs = frames_[frameIndex_];
+    int64_t t0 = clockNs();
     VkResult vr = vk_.waitForFences(device_, 1, &fs.inFlight, VK_TRUE, UINT64_MAX);
+    drawStats_.fenceNs += clockNs() - t0;
     if (vr != VK_SUCCESS) {
       deviceRemoved_ = true;
       setLastError(std::string("vkWaitForFences failed: ") + vkResultName(vr));
@@ -2278,17 +2291,22 @@ public:
       fs.submitted = 0;
     }
     uint32_t imageIdx = 0;
-    if (windowed && !clearOnly && numViews && srgb_ != views[0].srgbBackbuffer) {
+    const bool scaled = sceneWidth && sceneHeight &&
+                        (sceneWidth < logicalExtent_.width || sceneHeight < logicalExtent_.height);
+    if (windowed && !clearOnly && numViews && (srgb_ != views[0].srgbBackbuffer || (scaled && canScale_ && !sceneBlit_))) {
       srgb_ = views[0].srgbBackbuffer;
-      const SwapchainCreateResult sr = createSwapchainResources(0, 0);
+      sceneBlit_ |= scaled;
+      const SwapchainCreateResult sr = createSwapchainResources(logicalExtent_.width, logicalExtent_.height);
       if (sr == SwapchainCreateResult::SurfaceLost) return deferSurface("sRGB swapchain recreation");
       if (sr != SwapchainCreateResult::Ok) return fail("sRGB swapchain recreation failed");
     }
     if (windowed) {
       // A paused producer need not make forward progress. Let the game
       // process its suspend command instead of blocking the render thread.
+      t0 = clockNs();
       vr = vk_.acquireNextImageKHR(device_, swapchain_, 100000000ULL, fs.imageAvailable, VK_NULL_HANDLE,
                                    &imageIdx);
+      drawStats_.acquireNs += clockNs() - t0;
       if (vr == VK_TIMEOUT || vr == VK_NOT_READY) return true;
       if (vr == VK_ERROR_SURFACE_LOST_KHR || vr == VK_ERROR_OUT_OF_DATE_KHR)
         return deferSurface("vkAcquireNextImageKHR");
@@ -2336,7 +2354,7 @@ public:
     int32_t lastScene = -1;
     VkExtent2D sceneLogical{sceneWidth, sceneHeight}, sceneExtent = sceneLogical;
     if (isSwappedRotation(swapchainRotation_)) std::swap(sceneExtent.width, sceneExtent.height);
-    if (canScale_ && sceneWidth && sceneHeight && sceneWidth <= logicalExtent_.width &&
+    if (canScale_ && sceneBlit_ && sceneWidth && sceneHeight && sceneWidth <= logicalExtent_.width &&
         sceneHeight <= logicalExtent_.height &&
         (sceneWidth < logicalExtent_.width || sceneHeight < logicalExtent_.height)) {
       for (int32_t i = 0; i <= lastBackbufferView; ++i) {
@@ -2348,6 +2366,21 @@ public:
     }
     if (lastScene >= 0 && !prepareScene(fs, sceneExtent)) lastScene = -1;
     if (lastScene < 0 && !sceneWidth && fs.sceneFb) releaseScene(fs);
+
+    // Earlier frames may already have written a newly marked target.
+    if (!clearOnly && markVertexSampledTargets(views, numViews)) barrierForVertexReads(fs.cmd);
+
+    // The scene pass is only resumed if an offscreen view, blit or dispatch interrupts it.
+    uint8_t sceneDsStore = kStoreDontCare;
+    bool sceneStarted = false;
+    for (int32_t i = 0; i <= lastScene; ++i) {
+      const auto &v = views[i];
+      sceneStarted |= v.fbh == 0xffff;
+      if (sceneStarted && (v.fbh != 0xffff || v.numBlits ||
+                           (v.draws && std::any_of(v.draws, v.draws + v.numDraws,
+                                                   [](const WyvernDrawCall &d) { return d.compute; }))))
+        sceneDsStore = kStoreStore;
+    }
 
     analyzeFramePasses(views, numViews, clearOnly, windowed, lastBackbufferView, lastScene);
     size_t passPlanCursor = 0;
@@ -2372,7 +2405,14 @@ public:
     auto endActivePass = [&]() {
       if (!rpActive) return;
       vk_.cmdEndRenderPass(fs.cmd);
-      if (rpOff) resolveMips(fs.cmd, *rpOff);
+      if (rpOff) {
+        resolveMips(fs.cmd, *rpOff);
+        for (const auto &a : rpOff->attachments)
+          if (textures_.at(a.handle.idx).vertexSampled) {
+            barrierForVertexReads(fs.cmd);
+            break;
+          }
+      }
       rpActive = false;
       activeFb = VK_NULL_HANDLE;
       rpLastView = -1;
@@ -2404,8 +2444,8 @@ public:
         const VkImageAspectFlags asp = aspects(depthFormat_);
         const uint8_t load = first ? kLoadClear : kLoadLoad;
         const uint32_t key = makeSwapchainPassKey(
-            load, false, first, (asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? load : kLoadDontCare, kStoreStore,
-            (asp & VK_IMAGE_ASPECT_STENCIL_BIT) ? load : kLoadDontCare, kStoreStore);
+            load, false, first, (asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? load : kLoadDontCare, sceneDsStore,
+            (asp & VK_IMAGE_ASPECT_STENCIL_BIT) ? load : kLoadDontCare, sceneDsStore);
         rp.renderPass = getOrCreateSwapchainPass(key);
         rp.framebuffer = target.fb;
         rp.renderArea.extent = target.extent;
@@ -2482,7 +2522,7 @@ public:
             plan ? plan->stencilStore : ((dsAsp & VK_IMAGE_ASPECT_STENCIL_BIT) ? kStoreStore : kStoreDontCare);
         const uint32_t key = makeOffscreenPassKey(
             colorClearMask, msDiscardMask, depthLoad, depthStore, stencilLoad, stencilStore,
-            anyVshSamplesTexture_, deviceInfo_.compute && anyComputeCreated_);
+            deviceInfo_.compute && anyComputeCreated_);
         rp.renderPass = getOrCreateOffscreenPass(*off, key);
         rp.framebuffer = target.fb;
         rp.renderArea.extent = target.extent;
@@ -2900,7 +2940,9 @@ public:
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &pendingImageIndex_;
 
+    const int64_t t0 = clockNs();
     const VkResult vr = vk_.queuePresentKHR(presentQueue_, &pi);
+    drawStats_.presentNs += clockNs() - t0;
     pollTiming();
     if (vr == VK_ERROR_OUT_OF_DATE_KHR || vr == VK_ERROR_SURFACE_LOST_KHR)
       return deferSurface("vkQueuePresentKHR");
@@ -3285,6 +3327,12 @@ public:
         p.hasNonUboBindings = true;
       }
     }
+    for (const auto &b : p.bindings)
+      if ((b.layout.stageFlags & VK_SHADER_STAGE_VERTEX_BIT) &&
+          (b.layout.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           b.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           b.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))
+        p.vertexSamples = true;
     std::sort(p.bindings.begin(), p.bindings.end(),
               [](const Descriptor &a, const Descriptor &b) { return a.layout.binding < b.layout.binding; });
     std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -3576,15 +3624,49 @@ public:
   static uint32_t makeOffscreenPassKey(uint8_t colorClearMask, uint8_t msDiscardMask,
                                        uint8_t depthLoad, uint8_t depthStore,
                                        uint8_t stencilLoad, uint8_t stencilStore,
-                                       bool vshSamples, bool hasCompute) {
+                                       bool hasCompute) {
     return uint32_t(colorClearMask) |
            (uint32_t(msDiscardMask) << 8) |
            (uint32_t(depthLoad & 3u) << 16) |
            (uint32_t(depthStore & 1u) << 18) |
            (uint32_t(stencilLoad & 3u) << 19) |
            (uint32_t(stencilStore & 1u) << 21) |
-           (uint32_t(vshSamples ? 1u : 0u) << 22) |
            (uint32_t(hasCompute ? 1u : 0u) << 23);
+  }
+
+  // Attachment writes -> vertex-shader reads. FRAGMENT and TRANSFER chain to the pass's own end dependency.
+  void barrierForVertexReads(VkCommandBuffer cmd) {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vk_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+#ifndef __ANDROID__
+    ++renderPassAudit.vertexBarriers;
+#endif
+  }
+
+  // Sticky: marks render targets that a vertex shader samples. True when one is newly marked.
+  bool markVertexSampledTargets(const WyvernViewPass *views, uint32_t numViews) {
+    bool added = false;
+    for (uint32_t i = 0; anyVshSamplesTexture_ && i < numViews; ++i) {
+      for (uint32_t j = 0; views[i].draws && j < views[i].numDraws; ++j) {
+        const auto &draw = views[i].draws[j];
+        if (draw.compute || !draw.bindings) continue;
+        auto prog = programs_.find(draw.program);
+        if (prog == programs_.end() || !prog->second.vertexSamples) continue;
+        for (unsigned b = 0; b < draw.numBindings; ++b) {
+          const auto &bind = draw.bindings[b];
+          if (bind.type != 0 && bind.type != 3) continue;
+          auto tit = textures_.find(bind.handle);
+          if (tit != textures_.end() && tit->second.attachment && !tit->second.vertexSampled)
+            added = tit->second.vertexSampled = true;
+        }
+      }
+    }
+    return added;
   }
 
   static std::array<VkSubpassDependency, 2> swapchainPassDependencies(
@@ -3630,7 +3712,7 @@ public:
 
   static std::array<VkSubpassDependency, 2> offscreenPassDependencies(
       bool hasColor, bool hasDepth, bool loadsColor, bool storesDepthOrStencil,
-      bool vshSamples, bool hasCompute) {
+      bool hasCompute) {
     const VkPipelineStageFlags dsStages =
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     const VkPipelineStageFlags passStages =
@@ -3638,13 +3720,14 @@ public:
         (hasDepth ? dsStages : 0u);
     const VkPipelineStageFlags shaderStages =
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-        (vshSamples ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u) |
         (hasCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u);
 
     VkSubpassDependency in{};
     in.srcSubpass = VK_SUBPASS_EXTERNAL;
     in.dstSubpass = 0;
-    in.srcStageMask = passStages | shaderStages | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    // Vertex stage as a source only: a pass must not overwrite what earlier vertex work still reads.
+    // The opposite direction is an explicit barrier (barrierForVertexReads), so later vertex work does not wait.
+    in.srcStageMask = passStages | shaderStages | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     in.dstStageMask = passStages;
     in.srcAccessMask = (hasColor ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0u) |
                        (hasDepth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0u) |
@@ -3676,7 +3759,7 @@ public:
       const VkPipelineStageFlags both = d.srcStageMask | d.dstStageMask;
       if (both & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) ++renderPassAudit.allCommandsDeps;
       if (both & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) ++renderPassAudit.computeDeps;
-      if (both & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) ++renderPassAudit.vertexDeps;
+      if (d.dstStageMask & VK_PIPELINE_STAGE_VERTEX_SHADER_BIT) ++renderPassAudit.vertexDeps;
       if (d.dstSubpass == VK_SUBPASS_EXTERNAL &&
           d.dstStageMask == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT && d.dstAccessMask == 0)
         ++renderPassAudit.finalPresentBottomOfPipe;
@@ -3933,7 +4016,6 @@ public:
     const uint8_t rawDepthStore = (key >> 18) & 1u;
     const uint8_t rawStencilLoad = (key >> 19) & 3u;
     const uint8_t rawStencilStore = (key >> 21) & 1u;
-    const bool vshSamples = ((key >> 22) & 1u) != 0;
     const bool hasCompute = ((key >> 23) & 1u) != 0;
     bool loadsAnyColor = false;
     bool storesDepthOrStencil = false;
@@ -3996,7 +4078,7 @@ public:
     sub.pResolveAttachments = resolves.empty() ? nullptr : resolves.data();
     sub.pDepthStencilAttachment = t.depth ? &depth : nullptr;
     auto deps = offscreenPassDependencies(!colors.empty(), t.depth != VK_FORMAT_UNDEFINED, loadsAnyColor,
-                                          storesDepthOrStencil, vshSamples, hasCompute);
+                                          storesDepthOrStencil, hasCompute);
     VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rp.attachmentCount = desc.size();
     rp.pAttachments = desc.data();
@@ -4111,7 +4193,7 @@ public:
         (dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) ? kStoreStore : kStoreDontCare,
         (dsAsp & VK_IMAGE_ASPECT_STENCIL_BIT) ? kLoadLoad : kLoadDontCare,
         (dsAsp & VK_IMAGE_ASPECT_STENCIL_BIT) ? kStoreStore : kStoreDontCare,
-        anyVshSamplesTexture_, deviceInfo_.compute && anyComputeCreated_);
+        deviceInfo_.compute && anyComputeCreated_);
     if (!createOffscreenRenderPass(off, defaultKey, t.pass)) return false;
     off.passVariants[defaultKey] = t.pass;
     VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -4455,8 +4537,8 @@ private:
     if (slice.block) {
       slice.block->ranges.release(slice.offset, slice.size);
       if (!slice.block->ranges.empty()) return;
-      const auto same = [&](const auto &b) { return b->type == slice.block->type && b->host == slice.block->host; };
-      // Keep one empty block per kind so a single buffer coming and going does not hit the driver.
+      const auto same = [&](const auto &b) { return b->type == slice.block->type && b->host == slice.block->host && b->ranges.empty(); };
+      // Keep one empty block per kind so a buffer coming and going at a block boundary does not hit the driver.
       if (std::count_if(memoryBlocks_.begin(), memoryBlocks_.end(), same) == 1) return;
       memoryBlocks_.erase(std::find_if(memoryBlocks_.begin(), memoryBlocks_.end(),
                                        [&](const auto &b) { return b.get() == slice.block; }));
@@ -4562,15 +4644,26 @@ private:
       cancelBufferCopies(buf.spare);
     }
     // GL orphans transient storage before uploading its used prefix.
-    // Alternate only on consecutive use, preserving partial updates in place.
-    if (buf.dynamic && (discard || size == buf.size) && pendingUse(buf) &&
-        buf.lastUse + 1 >= nextSerial_) {
-      if (!buf.spare.buffer) {
-        BufferResource fresh{};
-        if (!createHostVisibleBuffer(buf.size, buf.usage, buf.flags, true, nullptr, fresh)) return false;
-        buf.spare = fresh;
+    // Alternate only while the GPU still reads the buffer, preserving partial updates in place.
+    if (buf.dynamic && (discard || size == buf.size) && pendingUse(buf)) {
+      // submitViews waits for this frame slot next anyway. Waiting first leaves only the last frame in flight,
+      // so one spare is always free and no staging copy is needed. A slot whose submit failed has an
+      // unsignaled fence, but its serial is already complete.
+      FrameSync &fs = frames_[frameIndex_];
+      if (fs.serial > completedSerial_) {
+        const int64_t t0 = clockNs();
+        if (vk_.waitForFences(device_, 1, &fs.inFlight, VK_TRUE, UINT64_MAX) == VK_SUCCESS)
+          completedSerial_ = std::max(completedSerial_, fs.serial);
+        drawStats_.fenceNs += clockNs() - t0;
       }
-      std::swap(static_cast<BufferAllocation &>(buf), buf.spare);
+      if (pendingUse(buf)) {
+        if (!buf.spare.buffer) {
+          BufferResource fresh{};
+          if (!createHostVisibleBuffer(buf.size, buf.usage, buf.flags, true, nullptr, fresh)) return false;
+          buf.spare = fresh;
+        }
+        std::swap(static_cast<BufferAllocation &>(buf), buf.spare);
+      }
     }
     // Waiting here for the GPU to drop the previous frame serialises CPU and GPU (the in-world
     // ~90 FPS ceiling). Copy through the staging ring at the top of the next frame instead. Once a
@@ -4898,7 +4991,8 @@ private:
                                   VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     canScale_ = (scaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
                           (sceneProps.optimalTilingFeatures & blitFeatures) == blitFeatures;
-    if (canScale_) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    // Only while render scale needs the blit: some Mali drivers drop framebuffer compression for this usage.
+    if (canScale_ && sceneBlit_) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     uint32_t qfIndices[2] = {graphicsFamily_, presentFamily_};
     if (graphicsFamily_ != presentFamily_) {
       sci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -6128,6 +6222,14 @@ private:
       ds.stencilTestEnable = VK_TRUE;
       ds.front = stencilState(uint32_t(draw.stencil));
       ds.back = draw.stencil >> 32 ? stencilState(draw.stencil >> 32) : ds.front;
+      // Old Mali drivers break discard + stencil with depth testing off; an always-passing test avoids it.
+      if (quirks_.stencilDiscardBug && !ds.depthTestEnable) {
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+#ifndef __ANDROID__
+        ++renderPassAudit.stencilDiscardWorkarounds;
+#endif
+      }
     }
 
     VkPipelineColorBlendAttachmentState cba{};
@@ -6205,7 +6307,10 @@ private:
       stages[0].module = converted;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
+    const int64_t t0 = clockNs();
     const VkResult vr = vk_.createGraphicsPipelines(device_, pipelineCache_, 1, &gpci, nullptr, &pipe);
+    drawStats_.pipeNs += clockNs() - t0;
+    ++drawStats_.pipesBuilt;
     if (converted) vk_.destroyShaderModule(device_, converted, nullptr);
     if (vr != VK_SUCCESS) {
       pipelines_[key] = VK_NULL_HANDLE;  // negative cache so we don't stall every frame
@@ -7335,11 +7440,13 @@ private:
   VkDeviceMemory depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
   bool canScale_ = false;
+  bool sceneBlit_ = false;  // render scale has been used, so the swapchain takes blits
   VkRenderPass resumePass_ = VK_NULL_HANDLE;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   std::unordered_map<uint32_t, VkRenderPass> swapchainPassVariants_;
   std::vector<VkFramebuffer> framebuffers_;
   bool anyVshSamplesTexture_ = false;
+  GpuQuirks quirks_;
   bool anyComputeCreated_ = false;
 
   struct PassPlan {

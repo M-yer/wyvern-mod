@@ -689,7 +689,8 @@ void thermalMonitorLoop() {
   if (!thermalMgr && (metrics::enabled || gCfg.adaptive)) wyvern::logWarn("AThermal unavailable");
 
   // Initial GameManager loading hint (best-effort, non-blocking).
-  if (gCfg.adpf) {
+  // Vulkan presents outside the EGL hook that ends this state, so it would claim "loading" for the whole session.
+  if (gCfg.adpf && !gCfg.vulkan) {
     trySetAndroidGameState(true);
   }
 
@@ -792,6 +793,14 @@ void paceTurbo() {
 #ifdef __ANDROID__
   thread_local int64_t last = 0;
   last = pace(last, monoNowNs());
+#endif
+}
+
+int thermalStatus() {
+#ifdef __ANDROID__
+  return gLatestThermalStatus.load(std::memory_order_relaxed);
+#else
+  return -1;
 #endif
 }
 

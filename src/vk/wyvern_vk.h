@@ -37,6 +37,7 @@ struct WyvernCaps {
   bool allowLateSurface = false;    // enable surface+swapchain exts even when initial window == nullptr
   bool bottomLeftRenderTargets = false;  // GLES adapter samples FBO row zero at the bottom.
   bool disableMsaa = true;          // cheap path for Tier 1 mobile GPUs (no MSAA resolve pass)
+  bool forceArmQuirks = false;      // tests: apply the old-Mali driver workarounds on any GPU
   // Active negotiated tier & feature flags (populated by wyvern_vk_get_active_caps).
   wyvern::vk::WyvernTier activeTier = wyvern::vk::WyvernTier::None;
   bool useClassicRenderPass = true;
@@ -243,6 +244,8 @@ struct WyvernDrawStats {
   uint32_t syncWaits = 0, stagingUploads = 0, deferredDestroys = 0;
   uint32_t descCacheHits = 0, bindSkips = 0;
   uint32_t bufWaits = 0, bufStaged = 0;  // GPU waits in buffer updates / updates staged instead
+  int64_t fenceNs = 0, acquireNs = 0, presentNs = 0, pipeNs = 0;  // time blocked in / spent on each
+  uint32_t pipesBuilt = 0;
   uint32_t memAllocs = 0, memAllocLimit = 0;  // live VkDeviceMemory objects / the driver's cap
 };
 WyvernDrawStats wyvern_vk_take_draw_stats(bgfx::RendererContextI *ctx);

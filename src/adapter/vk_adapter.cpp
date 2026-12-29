@@ -6,6 +6,7 @@
 #include "vk/gpu_quirks.h"
 #include "adapter/resource_table.hpp"
 #include "adapter/view_rect.hpp"
+#include "boost/android_perf.hpp"
 #include "loader/fps_overlay.hpp"
 #include "loader/log.hpp"
 #include "loader/status.hpp"
@@ -277,6 +278,7 @@ struct VulkanAdapterObject {
   int64_t lastStatsNs = 0;
   uint64_t totalFrames = 0;
   uint64_t periodFrames = 0;
+  int64_t lastCpuNs = 0;
   uint64_t periodSubmits = 0;
   uint64_t periodOffscreenViews = 0;
   uint64_t periodWalkedDraws = 0;
@@ -395,6 +397,11 @@ struct VulkanAdapterObject {
 
     const auto rc = resources.counts();
     const auto drops = wyvern_vk_take_draw_stats(vk);
+    // Long fence waits mean the GPU is the limit; cpu (this render thread) close to the frame time means the CPU is.
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    const int64_t cpuNs = ts.tv_sec * 1'000'000'000LL + ts.tv_nsec;
+    const auto perFrame = [&](int64_t ns) { return periodFrames ? ns / 1e6 / static_cast<double>(periodFrames) : 0.0; };
     wyvern::vk::ShaderCacheStats sc{};
     if (vk) wyvern_vk_get_shader_cache_stats(vk, &sc);
     if (metrics::enabled) wyvern::logInfo("measure: %s", metrics::summary(true).c_str());
@@ -403,7 +410,8 @@ struct VulkanAdapterObject {
         "res[vb=%zu ib=%zu ssbo=%zu sh=%zu prog=%zu tex=%zu fb=%zu u=%zu] scache[hit=%llu miss=%llu] "
         "empty=%u clipped=%u rejected=%u pipeline_failures=%u offscreen_views=%llu "
         "occl_query=%llu occl_cond=%llu walk_skipped=%llu "
-        "opt[rp=%u merged=%u sync=%u stg_up=%u def_del=%u desc_hit=%u bind_skip=%u buf_wait=%u buf_stg=%u] mem[allocs=%u/%u]",
+        "opt[rp=%u merged=%u sync=%u stg_up=%u def_del=%u desc_hit=%u bind_skip=%u buf_wait=%u buf_stg=%u] mem[allocs=%u/%u] "
+        "ms/frame[fence=%.2f acquire=%.2f present=%.2f cpu=%.2f] pipes[new=%u ms=%.1f] thermal=%d",
         static_cast<long long>(elapsed / 1'000'000LL),
         clearOnlyMode ? "vulkan-clear" : "vulkan",
         static_cast<unsigned long long>(periodFrames),
@@ -420,7 +428,10 @@ struct VulkanAdapterObject {
         static_cast<unsigned long long>(periodSkippedItems),
         drops.renderPasses, drops.passesMerged, drops.syncWaits, drops.stagingUploads,
         drops.deferredDestroys, drops.descCacheHits, drops.bindSkips,
-        drops.bufWaits, drops.bufStaged, drops.memAllocs, drops.memAllocLimit);
+        drops.bufWaits, drops.bufStaged, drops.memAllocs, drops.memAllocLimit,
+        perFrame(drops.fenceNs), perFrame(drops.acquireNs), perFrame(drops.presentNs), perFrame(cpuNs - lastCpuNs),
+        drops.pipesBuilt, drops.pipeNs / 1e6, boost::thermalStatus());
+    lastCpuNs = cpuNs;
     wyvern::logFlush();
 
     periodFrames = 0;

@@ -19,6 +19,9 @@ namespace wyvern::abi::rd_1_26_70 {
 struct ClearQuad {};
 struct TextVideoMemBlitter {};
 }
+namespace wyvern::boost {
+int thermalStatus() { return -1; }  // Android only
+}
 namespace rd = wyvern::abi::rd_1_26_70;
 using namespace wyvern;
 using namespace wyvern::vk;
@@ -547,7 +550,11 @@ void main() {
     for (auto transform : pureTransforms) {
       rotWin.currentTransform = transform;
       CHECK(wyvern_vk_recreate_swapchain(vk, &rotWin, kW, kH));
+      renderPassAudit.reset();
       renderFrame(true);
+      // Nothing resumes the scene, so its depth/stencil is not stored.
+      CHECK(renderPassAudit.depthStoreStore == 0 && renderPassAudit.depthStoreDontCare == 2);
+      CHECK(renderPassAudit.stencilStoreStore == 0);
       std::vector<uint8_t> scaled(kW * kH * 4);
       CHECK(wyvern_vk_read_swapchain(vk, scaled.data(), scaled.size(), &rw, &rh, true));
       const auto *world = pxAt(scaled, kW, 10, 10);
@@ -629,6 +636,16 @@ void main() {
       CHECK(renderPassAudit.depthStoreStore == 0 && renderPassAudit.depthStoreDontCare == 2);
       CHECK(renderPassAudit.depthLoadClear == 2 && renderPassAudit.depthLoadLoad == 0);
       CHECK(renderPassAudit.colorLoadClear == 3 && renderPassAudit.colorLoadLoad == 0);
+
+      // Scaled, with an offscreen view in the middle of the scene: it is resumed, so depth is kept.
+      splitViews[0].projMat[11] = splitViews[2].projMat[11] = -1;
+      splitViews[0].projMat[15] = splitViews[2].projMat[15] = 0;
+      splitViews[2].clearFlags = 0;
+      renderPassAudit.reset();
+      CHECK(wyvern_vk_submit_views(vk, splitViews, 3, false, nullptr, &executed, kW / 2, kH / 2) && executed == 3);
+      CHECK(wyvern_vk_present(vk, &presented) && presented);
+      CHECK(renderPassAudit.depthStoreStore == 2 && renderPassAudit.depthStoreDontCare == 1);
+      CHECK(renderPassAudit.depthLoadLoad == 1);
     }
 
     // Fallback to IDENTITY when currentTransform is not a pure rotation (mirror) or unsupported.

@@ -33,6 +33,8 @@ struct RenderPassAudit {
   unsigned allCommandsDeps = 0;
   unsigned computeDeps = 0;
   unsigned vertexDeps = 0;
+  unsigned vertexBarriers = 0;
+  unsigned stencilDiscardWorkarounds = 0;
   unsigned begun = 0;
   unsigned colorLoadClear = 0;
   unsigned colorLoadLoad = 0;
