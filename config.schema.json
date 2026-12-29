@@ -16,6 +16,11 @@
       "description": "Renders past the display refresh rate. Uses more battery and heat. Restart to apply.",
       "type": "boolean", "default": false
     },
+    "customShaders": {
+      "title": "Custom shaders",
+      "description": "Loads custom .material.bin shaders from Wyvern data/shaders/renderer/materials/. Disabled by safe mode or another loader. Restart to apply.",
+      "type": "boolean", "default": false
+    },
     "optTerrainMasks": {
       "title": "Fast terrain layer masks",
       "description": "Uses a self-calibrated lookup table to compute visible terrain layer masks. Identical appearance; applies live.",
@@ -66,10 +71,10 @@
       "description": "Draws an on-screen FPS readout in the top-left corner. Applies live.",
       "type": "boolean", "default": false
     },
-    "vulkanStrict": {
+    "strictVulkan": {
       "title": "Strict Vulkan (no GL fallback)",
       "description": "Log Vulkan failures and report renderer failure to Minecraft without switching to GL.",
-      "type": "boolean", "default": true
+      "type": "boolean", "default": false
     },
     "turboCap": { "title": "GL Turbo FPS cap", "type": "string", "enum": ["off", "30", "45", "60", "display"], "default": "off" },
     "turboHeat": { "title": "GL Turbo adaptive heat ladder", "type": "boolean", "default": false },

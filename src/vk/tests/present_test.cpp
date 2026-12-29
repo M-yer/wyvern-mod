@@ -235,13 +235,12 @@ void main() { gl_FragColor = texture(s_tex,vec2(.375,.875)); }
   flip(6);
   v.destroyFrameBuffer(ctx, {7});
   CHECK(windows[1].acquisitions == 2 && windows[2].refs == 1);
-  // The strict path used to call abort() when recording failed.
+  // The game reads "device removed" as a dead renderer and starts over, so a stale framebuffer must not say so.
   f->view[0].fbh.idx = 999;
   submit();
-  CHECK(v.isDeviceRemoved(ctx));
-  v.flip(ctx);
-  CHECK(status::frames == 6);
-  std::puts("[PASS] strict failure reported to game without abort or spare flip");
+  CHECK(!v.isDeviceRemoved(ctx));
+  flip(7);
+  std::puts("[PASS] stale framebuffer skipped, frame still presented, device not reported removed");
   adapter::destroyVulkanAdapter(ctx);
   CHECK(windows[1].refs == 1);
   std::puts("[PASS] suspend, stale resume, null, replacement, resize and same-window recovery");
@@ -357,7 +356,7 @@ void main() {
     att.handle = {0};
     vk->createFrameBuffer({0}, 1, &att);
 
-    auto renderFrame = [&]() {
+    auto renderFrame = [&](bool halfResolution = false) {
       WyvernDrawCall offDraw{};
       offDraw.program = 14;
       offDraw.numVertices = 3;
@@ -409,6 +408,8 @@ void main() {
       views[1].fbh = 0xffffu;
       views[1].rect[2] = kW;
       views[1].rect[3] = kH;
+      views[1].projMat[11] = -1;
+      views[1].projMat[15] = 0;
       views[1].clearFlags = 1;
       views[1].clearColor[0] = 20.0f / 255.0f;
       views[1].clearColor[1] = 30.0f / 255.0f;
@@ -436,7 +437,8 @@ void main() {
       views[2].numDraws = 1;
 
       uint32_t executed = 0;
-      CHECK(wyvern_vk_submit_views(vk, views, 3, false, nullptr, &executed));
+      CHECK(wyvern_vk_submit_views(vk, views, 3, false, nullptr, &executed,
+                                   halfResolution ? kW / 2 : 0, halfResolution ? kH / 2 : 0));
       CHECK(executed == 5);
     };
 
@@ -539,6 +541,27 @@ void main() {
 
       CHECK(wyvern_vk_present(vk, &presented) && presented);
     }
+
+    // At half resolution gl_FragCoord is in a 32x16 target and the per-pixel
+    // varying advances by two. The HUD subviewport/scissor remains pixel-exact.
+    for (auto transform : pureTransforms) {
+      rotWin.currentTransform = transform;
+      CHECK(wyvern_vk_recreate_swapchain(vk, &rotWin, kW, kH));
+      renderFrame(true);
+      std::vector<uint8_t> scaled(kW * kH * 4);
+      CHECK(wyvern_vk_read_swapchain(vk, scaled.data(), scaled.size(), &rw, &rh, true));
+      const auto *world = pxAt(scaled, kW, 10, 10);
+      CHECK(std::abs(int(world[0]) - 21) <= 2 && std::abs(int(world[1]) - 86) <= 2 && world[2] == 0);
+      for (unsigned y = 2; y < 14; ++y)
+        for (unsigned x = 34; x < 60; ++x)
+          CHECK(closePx(pxAt(scaled, kW, x, y), pxAt(refLogical, kW, x, y), 0));
+      CHECK(wyvern_vk_present(vk, &presented) && presented);
+      renderFrame();
+      CHECK(wyvern_vk_read_swapchain(vk, scaled.data(), scaled.size(), &rw, &rh, true));
+      CHECK(scaled == refLogical);
+      CHECK(wyvern_vk_present(vk, &presented) && presented);
+    }
+    std::puts("[PASS] scaled world fragments, native HUD and live return to 100% across all rotations");
 
     // Rotated swapchain pass planning: analyzeFramePasses must compare view rects against
     // logicalExtent (64x32), not rotated physical swapchainExtent (32x64), so views with

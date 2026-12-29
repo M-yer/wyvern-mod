@@ -363,7 +363,6 @@ std::atomic<int32_t> gObservedRenderTid{0};
 std::atomic<float> gLatestHeadroom{NAN};
 std::atomic<int> gLatestThermalStatus{-1};
 
-std::atomic<EglSwapBuffersFn> gEglSwapOrig{nullptr};
 std::mutex gEglSwapMutex;
 void *gEglSwapTarget = nullptr, *gEglSwapChain = nullptr;
 std::atomic<int> gCap{0}, gScale{100};
@@ -528,7 +527,7 @@ void drawGlFpsOverlay(void *display, void *surface) {
 
 unsigned int eglSwapBuffersDetour(void *display, void *surface) {
   EglSwapBuffersFn orig = nullptr;
-  while (!(orig = gEglSwapOrig.load(std::memory_order_acquire))) {
+  while (!(orig = reinterpret_cast<EglSwapBuffersFn>(__atomic_load_n(&gEglSwapChain, __ATOMIC_ACQUIRE)))) {
     std::this_thread::yield();
   }
 
@@ -778,7 +777,6 @@ void installEglSwapHook() {
     wyvern::logError("EGL: failed to hook eglSwapBuffers — frame timing/cap disabled");
     return;
   }
-  gEglSwapOrig.store(reinterpret_cast<EglSwapBuffersFn>(orig), std::memory_order_release);
   gEglSwapTarget = sym;
   status::frameSource.store(true, std::memory_order_relaxed);
   logInfo("EGL: hooked eglSwapBuffers @ %p (fpsCap=%d)", sym, gCap.load());

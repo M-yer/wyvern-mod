@@ -81,9 +81,8 @@ void writeFormatted(Level level, const char *fmt, va_list args) {
   std::fprintf(gLogFile, "%02d:%02d:%02d.%03d [%s] %s\n",
                localTm.tm_hour, localTm.tm_min, localTm.tm_sec,
                static_cast<int>(ms.count()), levelTag(level), msg);
-  if (level != Level::Info) {
-    std::fflush(gLogFile);
-  }
+  // Every line: a native crash or forced restart must not take the log with it.
+  std::fflush(gLogFile);
 }
 
 }  // namespace

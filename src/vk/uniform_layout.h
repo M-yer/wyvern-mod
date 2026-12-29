@@ -27,7 +27,7 @@ struct UniformBlockLayout {
 };
 
 inline bool parseUniformBlock(const std::vector<uint32_t> &w, UniformBlockLayout &out) {
-  enum { OpName = 5, OpMemberName = 6, OpTypeFloat = 22, OpTypeVector = 23, OpTypeMatrix = 24,
+  enum { OpName = 5, OpMemberName = 6, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeMatrix = 24,
          OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43,
          OpVariable = 59, OpDecorate = 71, OpMemberDecorate = 72 };
   enum { DRowMajor = 4, DColMajor = 5,  // SPIR-V spec Decoration values
@@ -55,6 +55,8 @@ inline bool parseUniformBlock(const std::vector<uint32_t> &w, UniformBlockLayout
     case OpMemberName:
       if (n >= 4) memberNames[key(p[1], p[2])] = reinterpret_cast<const char *>(p + 3);
       break;
+    case OpTypeBool: types[p[1]] = {OpTypeBool, 0, 0}; break;
+    case OpTypeInt: types[p[1]] = {OpTypeInt, 0, 0}; break;
     case OpTypeFloat: types[p[1]] = {OpTypeFloat, 0, 0}; break;
     case OpTypeVector: if (n == 4) types[p[1]] = {OpTypeVector, p[2], p[3]}; break;
     case OpTypeMatrix: if (n == 4) types[p[1]] = {OpTypeMatrix, p[2], p[3]}; break;

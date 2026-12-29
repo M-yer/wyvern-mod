@@ -134,7 +134,7 @@ int main() {
 
     const Config repoDefault = loadConfigFile("config/config.json", &warn);
     assert(warn.empty());
-    assert(repoDefault.renderer == RendererMode::Vulkan && repoDefault.vulkanStrict);
+    assert(repoDefault.renderer == RendererMode::Vulkan && !repoDefault.strictVulkan);
     assert(repoDefault.renderScale == 100);
     assert(repoDefault.sharpening == 0);
     assert(repoDefault.boostEnabled);

@@ -1,7 +1,9 @@
+#include "adapter/gl_recovery.hpp"
 #include "adapter/vk_adapter.hpp"
 #include "loader/config.hpp"
 #include "loader/fps_overlay.hpp"
 #include "loader/log.hpp"
+#include "loader/material_loader.hpp"
 #include "loader/resolve.hpp"
 #include "proxy/proxy.hpp"
 #include "wyvern_boost.h"
@@ -54,6 +56,7 @@ public:
     if (!cfgWarning.empty()) {
       logWarn("config: %s", cfgWarning.c_str());
     }
+    adapter::VulkanGuard::build = __DATE__ " " __TIME__;
     mSafeMode = safeModeOnLoad(mConfig, mConfigPath, mDataDir);
     if (mSafeMode.active) {
       logWarn("SAFE MODE active: %s (restore=%s)",
@@ -98,6 +101,7 @@ public:
     if (mConfig.renderer == RendererMode::Vulkan || mConfig.renderer == RendererMode::VulkanClear)
       adapter::probeDisplayRate(ctx.javaVm());
     // Install renderer hooks before the Boost thread starts hooking, never concurrently.
+    materials::installHooks(mConfig, mDataDir);
     if (!installProxyHooks(targets, mConfig, mDataDir)) {
       logError("hook installation failed; stock GL remains active");
     }
@@ -121,6 +125,7 @@ public:
           logFlush();
           // Keep the Vulkan factory and destroy hooks installed during recovery.
           if (activeCfg.renderer != RendererMode::Vulkan) uninstallProxyHooks();
+          materials::disableRuntime();
           opt::uninstallHooks();
           wyvern_boost_shutdown();
           fps_overlay::setEnabled(false);
@@ -157,6 +162,7 @@ private:
   void stop() {
     mWatchdog.stop();
     mMenu.stop();
+    materials::uninstallHooks();
     opt::uninstallHooks();
     uninstallProxyHooks();
     wyvern_boost_shutdown();

@@ -4,7 +4,7 @@ from pathlib import Path
 from subprocess import check_output
 from zipfile import ZipFile
 
-pack = Path("release/Wyvern-v0.0.12-26.70-arm64.levipack")
+pack = Path("release/Wyvern-v0.0.13-26.70-arm64.levipack")
 kit = Path("Wyvern-tester-kit.zip")
 lib = Path("scripts/.build/libWyvern.so")
 notices = ["third_party/NOTICE.txt", "third_party/asr/MIT.txt", "third_party/sgsr/LICENSE"]

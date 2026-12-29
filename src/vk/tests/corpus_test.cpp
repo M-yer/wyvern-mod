@@ -78,12 +78,20 @@ int main(int argc, char **argv) {
         }
       }
       bool valid = true;
+      for (size_t a = 0; a < outputs.size(); ++a) {
+        for (size_t b = a + 1; b < outputs.size(); ++b) {
+          const uint32_t a0 = outputs[a].location, a1 = a0 + outputs[a].slots;
+          const uint32_t b0 = outputs[b].location, b1 = b0 + outputs[b].slots;
+          if (a0 < b1 && b0 < a1) valid = false;
+        }
+      }
       for (const auto &in : inputs) {
         unsigned matches = 0;
         for (const auto &out : outputs) {
           if (in.location != out.location) continue;
           ++matches;
-          valid &= out.name == in.name && out.type == in.type;
+          valid &= out.name == in.name && out.type == in.type &&
+                   out.typeSig == in.typeSig && out.slots == in.slots;
         }
         valid &= matches == 1;
       }

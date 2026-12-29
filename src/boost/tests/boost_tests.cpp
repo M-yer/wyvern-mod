@@ -247,30 +247,6 @@ void testRenderScaleMath() {
   CHECK(!computeScaledDimensions(-100, 1080, 75).valid);
   CHECK(!computeScaledDimensions(32, 32, 75).valid);
   CHECK(!computeScaledDimensions(20000, 1080, 75).valid);
-
-  // Viewport adjustment: native fullscreen -> scaled.
-  float vpFull[4] = {0.0f, 0.0f, 2400.0f, 1080.0f};
-  CHECK(adjustViewportRect(vpFull, 2400, 1080, 1800, 810));
-  CHECK(vpFull[0] == 0.0f && vpFull[1] == 0.0f && vpFull[2] == 1800.0f && vpFull[3] == 810.0f);
-
-  // Already-scaled viewport -> NOT double-scaled!
-  CHECK(!adjustViewportRect(vpFull, 2400, 1080, 1800, 810));
-  CHECK(vpFull[2] == 1800.0f && vpFull[3] == 810.0f);
-
-  // Sub-viewport positioned in right half of native screen -> proportionally scaled.
-  float vpSub[4] = {1200.0f, 0.0f, 1200.0f, 1080.0f};
-  CHECK(adjustViewportRect(vpSub, 2400, 1080, 1800, 810));
-  CHECK(std::fabs(vpSub[0] - 900.0f) < 0.01f && std::fabs(vpSub[2] - 900.0f) < 0.01f &&
-        std::fabs(vpSub[3] - 810.0f) < 0.01f);
-
-  // Small offscreen target (e.g. 512x512 shadow/preview) -> untouched.
-  float vpSmall[4] = {0.0f, 0.0f, 512.0f, 512.0f};
-  CHECK(!adjustViewportRect(vpSmall, 2400, 1080, 1800, 810));
-  CHECK(vpSmall[2] == 512.0f && vpSmall[3] == 512.0f);
-
-  // NaN / invalid rect -> ignored cleanly.
-  float vpNan[4] = {0.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), 1080.0f};
-  CHECK(!adjustViewportRect(vpNan, 2400, 1080, 1800, 810));
 }
 
 void testUpscalerInterface() {

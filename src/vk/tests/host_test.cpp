@@ -359,6 +359,227 @@ void testVulkan11DevicePolicy() {
   std::cout << "[PASS] testVulkan11DevicePolicy\n";
 }
 
+void testCustomPackRewriterAndVaryings() {
+  std::string err, glsl;
+  std::vector<uint32_t> vsWords, fsWords, patched;
+
+  // 1. Preprocessor scopes (#define, #ifdef/#else, dead-branch uniform, struct before uniform).
+  const std::string ppFs = R"(#version 310 es
+#extension GL_EXT_shader_texture_lod : require
+precision highp float;
+#define NUM_TAPS 3
+#define USE_WARM_TINT 1
+struct Palette { vec4 base; vec4 accent; };
+uniform Palette u_pal;
+#ifdef USE_WARM_TINT
+uniform vec4 u_weights[NUM_TAPS];
+#else
+uniform float u_weights;
+#endif
+#ifdef NEVER_DEFINED_FLAG
+uniform vec4 u_deadUniform;
+#endif
+in vec2 v_uv;
+out vec4 o_col;
+void main() {
+  o_col = u_pal.base * u_weights[0] + u_pal.accent * u_weights[2] + vec4(v_uv, 0.0, 1.0);
+}
+)";
+  CHECK(compileGlslEsToSpirv(ppFs, ShaderStage::Fragment, {}, fsWords, glsl, err));
+  CHECK(glsl.find("u_deadUniform") == std::string::npos);
+  CHECK(glsl.find("struct Palette") < glsl.find("uniform bgfx_Uniforms"));
+
+  // Dead-only uniform inside #ifdef must not produce an empty bgfx_Uniforms block.
+  const std::string deadUniformOnly = R"(#version 310 es
+precision highp float;
+#ifdef NEVER_DEFINED
+uniform vec4 u_never;
+#endif
+out vec4 o_col;
+void main() { o_col = vec4(1.0); }
+)";
+  CHECK(compileGlslEsToSpirv(deadUniformOnly, ShaderStage::Fragment, {}, fsWords, glsl, err));
+  CHECK(glsl.find("bgfx_Uniforms") == std::string::npos);
+
+  // 2. Identifiers containing "main" and struct member named "main" in a vertex shader.
+  const std::string mainVs = R"(#version 310 es
+precision highp float;
+in vec3 a_position;
+uniform vec4 u_mainColor;
+struct Domain { vec4 main; };
+varying vec4 v_mainOut;
+vec4 helper_main(vec4 remain) {
+  Domain d;
+  d.main = remain * u_mainColor;
+  return d.main;
+}
+void main(void) {
+  v_mainOut = helper_main(vec4(a_position, 1.0));
+  gl_Position = v_mainOut;
+}
+)";
+  const std::string mainFs = R"(#version 310 es
+precision highp float;
+varying vec4 v_mainOut;
+out vec4 o_color;
+void main() { o_color = v_mainOut; }
+)";
+  CHECK(compileGlslEsToSpirv(mainVs, ShaderStage::Vertex, {}, vsWords, glsl, err));
+  CHECK(glsl.find("u_mainColor") != std::string::npos);
+  CHECK(glsl.find("v_mainOut") != std::string::npos);
+  CHECK(glsl.find("helper_main") != std::string::npos);
+  CHECK(glsl.find("d.main") != std::string::npos);
+  CHECK(glsl.find("void wyvernMain") != std::string::npos);
+  CHECK(compileGlslEsToSpirv(mainFs, ShaderStage::Fragment, {}, fsWords, glsl, err));
+  {
+    Varyings vsOut, fsIn;
+    CHECK(readVaryings(vsWords, ShaderStage::Vertex, vsOut));
+    CHECK(readVaryings(fsWords, ShaderStage::Fragment, fsIn));
+    CHECK(linkVaryings(vsOut, fsIn, vsWords, patched, err));
+  }
+
+  // 3. Array, matrix, struct, and comma-separated varyings with location remapping & non-overlap.
+  const std::string complexVs = R"(#version 310 es
+precision highp float;
+in vec3 a_position;
+struct Surface {
+  vec3 normal;
+  vec2 uv;
+  mat2 basis;
+};
+out vec4 v_unusedArr[2];
+out mat3 v_tbn;
+out vec3 v_samples[3];
+out Surface v_surf;
+out vec2 v_a, v_b;
+void main() {
+  v_unusedArr[0] = vec4(1.0);
+  v_unusedArr[1] = vec4(2.0);
+  v_tbn = mat3(1.0);
+  v_samples[0] = a_position;
+  v_samples[1] = a_position * 0.5;
+  v_samples[2] = a_position * 0.25;
+  v_surf.normal = vec3(0.0, 1.0, 0.0);
+  v_surf.uv = a_position.xy;
+  v_surf.basis = mat2(1.0);
+  v_a = a_position.xy;
+  v_b = a_position.yz;
+  gl_Position = vec4(a_position, 1.0);
+}
+)";
+  // Declare FS inputs in reversed order and omit v_unusedArr to exercise multi-slot remapping.
+  const std::string complexFs = R"(#version 310 es
+precision highp float;
+struct Surface {
+  vec3 normal;
+  vec2 uv;
+  mat2 basis;
+};
+in vec2 v_b, v_a;
+in Surface v_surf;
+in vec3 v_samples[3];
+in mat3 v_tbn;
+out vec4 o_color;
+void main() {
+  vec3 n = v_tbn * v_surf.normal;
+  vec2 p = v_surf.basis * (v_a + v_b + v_surf.uv);
+  o_color = vec4(n + v_samples[0] + v_samples[2], p.x);
+}
+)";
+  CHECK(compileGlslEsToSpirv(complexVs, ShaderStage::Vertex, {}, vsWords, glsl, err));
+  CHECK(compileGlslEsToSpirv(complexFs, ShaderStage::Fragment, {}, fsWords, glsl, err));
+  {
+    Varyings vsOut, fsIn, remappedOut;
+    CHECK(readVaryings(vsWords, ShaderStage::Vertex, vsOut));
+    CHECK(readVaryings(fsWords, ShaderStage::Fragment, fsIn));
+    auto findVar = [](const Varyings &list, const char *name) -> const Varying * {
+      for (const auto &v : list) if (v.name == name) return &v;
+      return nullptr;
+    };
+    CHECK(findVar(vsOut, "v_unusedArr") && findVar(vsOut, "v_unusedArr")->slots == 2);
+    CHECK(findVar(vsOut, "v_tbn") && findVar(vsOut, "v_tbn")->slots == 3);
+    CHECK(findVar(vsOut, "v_samples") && findVar(vsOut, "v_samples")->slots == 3);
+    CHECK(findVar(vsOut, "v_surf") && findVar(vsOut, "v_surf")->slots == 4);
+    CHECK(findVar(vsOut, "v_a") && findVar(vsOut, "v_b"));
+    CHECK(linkVaryings(vsOut, fsIn, vsWords, patched, err));
+    CHECK(!patched.empty());
+    CHECK(readVaryings(patched, ShaderStage::Vertex, remappedOut));
+    // Verify no two VS outputs overlap across their [location, location + slots) ranges.
+    for (size_t i = 0; i < remappedOut.size(); ++i) {
+      for (size_t j = i + 1; j < remappedOut.size(); ++j) {
+        const uint32_t a0 = remappedOut[i].location, a1 = a0 + remappedOut[i].slots;
+        const uint32_t b0 = remappedOut[j].location, b1 = b0 + remappedOut[j].slots;
+        CHECK(!(a0 < b1 && b0 < a1));
+      }
+    }
+    // Verify every FS input matches its VS output exactly after remapping.
+    for (const auto &in : fsIn) {
+      const Varying *out = findVar(remappedOut, in.name.c_str());
+      CHECK(out && out->location == in.location && out->slots == in.slots && out->typeSig == in.typeSig);
+    }
+
+    // Mismatched array length or struct layout must be rejected by linkVaryings.
+    Varyings badIn = fsIn;
+    for (auto &v : badIn) {
+      if (v.name == "v_samples") { v.slots = 2; v.typeSig = "a2<v3<f32>>"; }
+    }
+    CHECK(!linkVaryings(vsOut, badIn, vsWords, patched, err));
+  }
+
+  // 4. Interface block varying with distinct VS/FS instance names (`vs_out` vs `fs_in`).
+  const std::string blockVs = R"(#version 310 es
+precision highp float;
+in vec3 a_position;
+out vec4 v_extra;
+out VS_OUT {
+  vec3 normal;
+  mat2 rot;
+  vec2 taps[2];
+} vs_out;
+void main() {
+  v_extra = vec4(1.0);
+  vs_out.normal = a_position;
+  vs_out.rot = mat2(1.0);
+  vs_out.taps[0] = a_position.xy;
+  vs_out.taps[1] = a_position.yz;
+  gl_Position = vec4(a_position, 1.0);
+}
+)";
+  const std::string blockFs = R"(#version 310 es
+precision highp float;
+in VS_OUT {
+  vec3 normal;
+  mat2 rot;
+  vec2 taps[2];
+} fs_in;
+out vec4 o_color;
+void main() {
+  vec2 t = fs_in.rot * (fs_in.taps[0] + fs_in.taps[1]);
+  o_color = vec4(fs_in.normal, t.x);
+}
+)";
+  CHECK(compileGlslEsToSpirv(blockVs, ShaderStage::Vertex, {}, vsWords, glsl, err));
+  CHECK(compileGlslEsToSpirv(blockFs, ShaderStage::Fragment, {}, fsWords, glsl, err));
+  {
+    Varyings vsOut, fsIn, remappedOut;
+    CHECK(readVaryings(vsWords, ShaderStage::Vertex, vsOut));
+    CHECK(readVaryings(fsWords, ShaderStage::Fragment, fsIn));
+    CHECK(fsIn.size() == 1 && fsIn[0].name == "block:VS_OUT" && fsIn[0].slots == 5);
+    CHECK(linkVaryings(vsOut, fsIn, vsWords, patched, err));
+    CHECK(!patched.empty());
+    CHECK(readVaryings(patched, ShaderStage::Vertex, remappedOut));
+    for (size_t i = 0; i < remappedOut.size(); ++i) {
+      for (size_t j = i + 1; j < remappedOut.size(); ++j) {
+        const uint32_t a0 = remappedOut[i].location, a1 = a0 + remappedOut[i].slots;
+        const uint32_t b0 = remappedOut[j].location, b1 = b0 + remappedOut[j].slots;
+        CHECK(!(a0 < b1 && b0 < a1));
+      }
+    }
+  }
+
+  std::cout << "[PASS] testCustomPackRewriterAndVaryings\n";
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +587,7 @@ int main() {
   testCompileGlslEs310VertexAndFragmentPair();
   testLegacyGlslEs100AndCompute();
   testRenderDragonTranslation();
+  testCustomPackRewriterAndVaryings();
   testShaderDiskCache();
   testVulkan11DevicePolicy();
   std::cout << "ALL WYVERN_VK HOST UNIT TESTS PASSED.\n";

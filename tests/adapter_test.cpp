@@ -478,12 +478,55 @@ void testCapabilityTiers() {
 }  // namespace
 
 int main() {
-  wyvern::adapter::GlRecovery recovery({});
-  CHECK(!recovery.consume());
-  recovery.request();
-  CHECK(recovery.consume());
-  CHECK(!recovery.consume());
-  std::puts("[PASS] one-shot GL recovery");
+  {
+    using wyvern::adapter::VulkanGuard;
+    const std::filesystem::path dir = "scripts/.build/guard-test";
+    std::filesystem::remove_all(dir);
+    VulkanGuard::build = "build A";
+    const VulkanGuard guard(dir);
+    VulkanGuard::newProcess();
+    CHECK(!guard.blocked() && guard.failures() == 0);
+    // Runtime failure: GL for the rest of this process, counted on disk before any restart.
+    guard.fail();
+    guard.fail();
+    CHECK(guard.blocked() && guard.failures() == 1);
+    guard.healthy();
+    CHECK(guard.failures() == 1);
+    // Next launch gets exactly one retry; a second failure sticks.
+    VulkanGuard::newProcess();
+    CHECK(!guard.blocked());
+    guard.fail();
+    VulkanGuard::newProcess();
+    CHECK(guard.blocked() && guard.failures() == 2);
+    guard.healthy();
+    CHECK(guard.blocked());
+    // Menu button or a new build give fresh attempts.
+    guard.reset();
+    CHECK(!guard.blocked());
+    guard.noteFailedLaunch();
+    guard.noteFailedLaunch();
+    CHECK(guard.blocked());
+    VulkanGuard::build = "build B";
+    CHECK(!guard.blocked());
+    // A healthy retry forgives the earlier failure.
+    guard.noteFailedLaunch();
+    guard.healthy();
+    CHECK(guard.failures() == 0);
+    // Without a data dir the process still stays on GL.
+    const VulkanGuard memoryOnly{{}};
+    memoryOnly.fail();
+    CHECK(memoryOnly.blocked());
+    VulkanGuard::newProcess();
+    std::puts("[PASS] Vulkan retry/fallback state machine");
+
+    wyvern::adapter::FirstFrameDeadline deadline;
+    constexpr int64_t second = 1'000'000'000;
+    for (int n = 1; n < deadline.kMinSubmits; ++n) CHECK(!deadline.expired(n == 1 ? 0 : 60 * second));
+    CHECK(deadline.expired(60 * second));
+    wyvern::adapter::FirstFrameDeadline fast;
+    for (int n = 0; n < 1000; ++n) CHECK(!fast.expired(second));
+    std::puts("[PASS] first frame deadline");
+  }
   {
     using namespace wyvern::vk;
     const auto old = gpuQuirksFor(kVendorArm, makeVkVersion(32, 1, 0));

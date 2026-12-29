@@ -1,5 +1,6 @@
 #include "safemode.hpp"
 
+#include "adapter/gl_recovery.hpp"
 #include "loader/log.hpp"
 
 #include <charconv>
@@ -65,6 +66,7 @@ bool hasActiveFeatures(const Config &cfg) {
          cfg.showFps ||
          cfg.measure ||
          cfg.uncapFps ||
+         cfg.customShaders ||
          cfg.optTerrainMasks ||
          cfg.optMaterialCache ||
          cfg.optChunkSort ||
@@ -86,9 +88,10 @@ Config makeSafeConfig(const Config &cfg) {
   safe.renderer = RendererMode::Vulkan;
   safe.boostEnabled = false;
   safe.showFps = false;
-  safe.vulkanStrict = true;
+  safe.strictVulkan = false;
   safe.measure = false;
   safe.uncapFps = false;
+  safe.customShaders = false;
   safe.optTerrainMasks = false;
   safe.optMaterialCache = false;
   safe.optChunkSort = false;
@@ -113,6 +116,7 @@ std::string describeActiveFeatures(const Config &cfg) {
   if (cfg.showFps) items.emplace_back("showFps");
   if (cfg.measure) items.emplace_back("measure");
   if (cfg.uncapFps) items.emplace_back("uncapFps");
+  if (cfg.customShaders) items.emplace_back("customShaders");
   if (cfg.optTerrainMasks) items.emplace_back("optTerrainMasks");
   if (cfg.optMaterialCache) items.emplace_back("optMaterialCache");
   if (cfg.optChunkSort) items.emplace_back("optChunkSort");
@@ -329,6 +333,9 @@ SafeModeState safeModeOnLoad(Config &config,
   const auto previousMarker = readLaunchMarker(dataDir);
   if (previousMarker.has_value()) {
     state.active = true;
+    // The renderer is listed first and only when it is not Vulkan.
+    if (!previousMarker->features.starts_with("gl") && !previousMarker->features.starts_with("proxy"))
+      adapter::VulkanGuard(dataDir).noteFailedLaunch();
     state.reason = formatSafeModeReason(*previousMarker);
     state.canRestore = savePreviousSnapshot(configPath, config);
     config = makeSafeConfig(config);

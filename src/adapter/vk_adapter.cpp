@@ -32,6 +32,8 @@
 #include <EGL/egl.h>
 #include <android/native_window.h>
 #include <jni.h>
+#include "boost/render_scale.hpp"
+#include "boost/render_scale_math.hpp"
 #include <dlfcn.h>
 #endif
 
@@ -226,11 +228,13 @@ struct VulkanAdapterObject {
   }
 #endif
   bool clearOnlyMode = false;
-  bool strict = false;
   bool suspended = false;
   bool failed = false;
 
   FailurePolicy failures;
+  std::string lastLoggedError;
+  FirstFrameDeadline firstFrame;
+  std::filesystem::path dataDir;
 
   // `what` overrides the backend's last error when the failing step is not a backend call.
   // Transient surface errors recreate the swapchain on the next frame; only device loss or a repeated
@@ -244,9 +248,9 @@ struct VulkanAdapterObject {
       return;
     }
     failed = true;
-    if (!strict) GlRecovery(shaderCacheDir).request();
-    wyvern::logError("vk-adapter: renderer failed (%s), %s", why,
-                     strict ? "reporting device loss" : "using stock GL on next factory call");
+    VulkanGuard(dataDir).fail();
+    wyvern::logError("vk-adapter: renderer failed (%s); OpenGL is used from now on. Restart Minecraft if the screen "
+                     "stays black", why);
     wyvern::logFlush();
   }
   bool loggedUnusedForkSlot[4] = {};
@@ -260,6 +264,7 @@ struct VulkanAdapterObject {
   // requests with requests, or a scaled/rotated request recreates the swapchain every frame.
   uint32_t lastReqW = 0;
   uint32_t lastReqH = 0;
+  uint32_t loggedSceneW = 0;
   std::string shaderCacheDir;
 
   ResourceTable resources;
@@ -398,7 +403,7 @@ struct VulkanAdapterObject {
         "res[vb=%zu ib=%zu ssbo=%zu sh=%zu prog=%zu tex=%zu fb=%zu u=%zu] scache[hit=%llu miss=%llu] "
         "empty=%u clipped=%u rejected=%u pipeline_failures=%u offscreen_views=%llu "
         "occl_query=%llu occl_cond=%llu walk_skipped=%llu "
-        "opt[rp=%u merged=%u sync=%u stg_up=%u def_del=%u desc_hit=%u bind_skip=%u buf_wait=%u buf_stg=%u]",
+        "opt[rp=%u merged=%u sync=%u stg_up=%u def_del=%u desc_hit=%u bind_skip=%u buf_wait=%u buf_stg=%u] mem[allocs=%u/%u]",
         static_cast<long long>(elapsed / 1'000'000LL),
         clearOnlyMode ? "vulkan-clear" : "vulkan",
         static_cast<unsigned long long>(periodFrames),
@@ -415,7 +420,7 @@ struct VulkanAdapterObject {
         static_cast<unsigned long long>(periodSkippedItems),
         drops.renderPasses, drops.passesMerged, drops.syncWaits, drops.stagingUploads,
         drops.deferredDestroys, drops.descCacheHits, drops.bindSkips,
-        drops.bufWaits, drops.bufStaged);
+        drops.bufWaits, drops.bufStaged, drops.memAllocs, drops.memAllocLimit);
     wyvern::logFlush();
 
     periodFrames = 0;
@@ -492,7 +497,7 @@ const char *slot05_getRendererName(const rd::RendererContextI *) {
 bool slot06_isDeviceRemoved(rd::RendererContextI *self) {
   auto *a = asAdapter(self);
   if (!a || !a->vk) return true;
-  if (a->vk->isDeviceRemoved()) a->recover("device removed (VK_ERROR_DEVICE_LOST)", true);
+  if (a->vk->isDeviceRemoved()) a->recover(nullptr, true);
   return a->failed;
 }
 
@@ -514,6 +519,7 @@ void slot07_flip(rd::RendererContextI *self) {
     a->launcher.tick();
   ++a->totalFrames;
   ++a->periodFrames;
+  if (a->totalFrames == VulkanGuard::kHealthyFrames) VulkanGuard(a->dataDir).healthy();
   a->maybeLogTelemetry();
 }
 
@@ -903,6 +909,8 @@ void slot51_submit(rd::RendererContextI *self, rd::Frame *render, rd::ClearQuad 
       reqH = render->resolution.height;
     }
   }
+  if (!a->totalFrames && !a->failed && a->readGameNativeWindow() && a->firstFrame.expired(monotonicNs()))
+    a->recover("no frame shown 10 s after start", true);
   if (!a->ensureSwapchainAttached(reqW, reqH)) return;
 
 #ifdef __ANDROID__
@@ -1040,9 +1048,30 @@ void slot51_submit(rd::RendererContextI *self, rd::Frame *render, rd::ClearQuad 
 
   const float fallback[4] = {0.06f, 0.09f, 0.14f, 1.0f};
   uint32_t execDraws = 0;
+  // Only the world is scaled, inside the backend. Views stay in the game's native layout.
+  uint32_t sceneWidth = 0, sceneHeight = 0;
+#ifdef __ANDROID__
+  if (const int scale = boost::renderScaleActivePercent(); scale < 100) {
+    const auto size = boost::computeScaledDimensions(a->lastWidth, a->lastHeight, scale);
+    if (size.valid) {
+      sceneWidth = size.width;
+      sceneHeight = size.height;
+    }
+  }
+  if (sceneWidth != a->loggedSceneW) {
+    a->loggedSceneW = sceneWidth;
+    wyvern::logInfo("vk-adapter: render scale world=%ux%u screen=%ux%u (0x0 = native)", sceneWidth, sceneHeight,
+                    a->lastWidth, a->lastHeight);
+  }
+#endif
   if (!wyvern_vk_submit_views(a->vk, a->vkViews.data(), static_cast<uint32_t>(a->vkViews.size()),
-                              /*clearOnly=*/false, fallback, &execDraws))
+                              /*clearOnly=*/false, fallback, &execDraws, sceneWidth, sceneHeight))
     a->recover();
+  // Skipped draws and resources only reach logcat; testers send wyvern.log.
+  if (const char *err = wyvern_vk_last_error(); err && a->lastLoggedError != err) {
+    a->lastLoggedError = err;
+    if (*err) wyvern::logWarn("vk-adapter: %s", err);
+  }
   a->periodWalkedDraws += a->walkedFrame.drawItems;
   a->periodExecDraws += execDraws;
 }
@@ -1195,20 +1224,13 @@ void *createVulkanAdapter(const Targets &targets,
   adapter->gameBase = targets.base;
   adapter->build = targets.build;
   adapter->clearOnlyMode = (config.renderer == RendererMode::VulkanClear);
-  adapter->strict = config.vulkanStrict;
+  adapter->dataDir = dataDir;
 
   if (!dataDir.empty()) {
     std::error_code ec;
     const auto cacheDir = dataDir / "shader_cache";
     std::filesystem::create_directories(cacheDir, ec);
     adapter->shaderCacheDir = cacheDir.string();
-  }
-
-  // Strict mode ignores a GL-recovery marker left by an earlier non-strict session.
-  if (GlRecovery(adapter->shaderCacheDir).consume() && !adapter->strict) {
-    wyvern::logError("vk-adapter: using stock GL: sticky marker drawpath-gl-once in %s from an earlier runtime failure (see its renderer-failed line)",
-                     adapter->shaderCacheDir.c_str());
-    return nullptr;
   }
 
   ANativeWindow *initialWindow = adapter->readGameNativeWindow();
@@ -1280,6 +1302,7 @@ void *createVulkanAdapter(const Targets &targets,
   if (!adapter->vk) {
     wyvern::logError("vk-adapter: falling back to GL: wyvern_vk_create failed, reason per device: %s",
                      wyvern_vk_last_error());
+    VulkanGuard(dataDir).fail();
     wyvern::logFlush();
     return nullptr;
   }

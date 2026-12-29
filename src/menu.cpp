@@ -1,4 +1,5 @@
 #include "menu.hpp"
+#include "adapter/gl_recovery.hpp"
 #include "boost/render_scale.hpp"
 #include "loader/fps_overlay.hpp"
 #include "loader/metrics.hpp"
@@ -85,6 +86,11 @@ bool Menu::publish() {
     }
   }
   schema.node(row("renderer", "Renderer: Vulkan", Type::Info));
+  if (const adapter::VulkanGuard guard(dataDir); guard.failures() > 0) {
+    if (guard.blocked())
+      schema.node(row("vulkanOff", "Vulkan failed, using OpenGL", Type::Info));
+    schema.node(row("retryVulkan", "Try Vulkan again (restart Minecraft)", Type::Button));
+  }
 
   for (const auto &t : menuToggles()) {
     const std::string_view k(t.key);
@@ -92,10 +98,12 @@ bool Menu::publish() {
     auto n = row(t.key, t.title, Type::Toggle, isOpt ? "Optimizations" : "Settings");
     if (k == "showFps") {
       n.description = "Draws an on-screen FPS readout in the top-left corner. Applies live.";
-    } else if (k == "vulkanStrict") {
-      n.description = "Log Vulkan failures and report renderer failure to Minecraft without switching to GL. Restart to apply.";
+    } else if (k == "strictVulkan") {
+      n.description = "Debugging only: a failed Vulkan start gives no picture instead of using GL. Restart to apply.";
     } else if (k == "uncapFps") {
       n.description = "Renders past the display refresh rate. Uses more battery and heat. Restart to apply.";
+    } else if (k == "customShaders") {
+      n.description = "Loads custom .material.bin shaders from Wyvern data/shaders/renderer/materials/. Disabled by safe mode or another loader. Restart to apply.";
     } else if (k == "optTerrainMasks") {
       n.description = "Uses a self-calibrated lookup table for terrain layer masks. Identical appearance; applies live.";
     } else if (k == "optMaterialCache") {
@@ -136,7 +144,8 @@ bool Menu::publish() {
   schema.node(std::move(cull));
   auto scale = slider("renderScale", "Render scale", pending.renderScale, 100, 50, 100);
   scale.unit = "%";
-  scale.description = "Applies live when moved in a world (game always starts at 100%). Requires Boost.";
+  scale.description = "Draws the 3D world at lower resolution; HUD stays sharp. Vulkan only, needs Boost. "
+                      "Applies live (game always starts at 100%).";
   schema.node(std::move(scale));
   schema.node(slider("vulkanMaxTier", "Max Vulkan tier", pending.vulkanMaxTier, 3, 1, 3));
 
@@ -173,6 +182,10 @@ void Menu::change(std::string_view key, std::string_view value) {
     exportPending = true;
     message = "Saving log…";
     wake.notify_one();
+  } else if (key == "retryVulkan") {
+    adapter::VulkanGuard(dataDir).reset();
+    message = "Restart Minecraft to try Vulkan again.";
+    logInfo("vulkan: failure count cleared from the menu");
   } else if (key == "restorePrevious") {
     Config restored;
     if (restorePreviousSettings(configPath, dataDir, restored)) {

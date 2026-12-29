@@ -13,6 +13,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <unordered_map>
 
 namespace wyvern::vk {
@@ -101,6 +102,455 @@ EShLanguage toGlslangStage(ShaderStage stage) {
   }
 }
 
+bool hasConditionalOrMacroDirective(const std::string &source) {
+  size_t i = 0;
+  const size_t n = source.size();
+  while (i < n) {
+    while (i < n && (source[i] == ' ' || source[i] == '\t' || source[i] == '\r')) ++i;
+    if (i < n && source[i] == '#') {
+      size_t j = i + 1;
+      while (j < n && (source[j] == ' ' || source[j] == '\t')) ++j;
+      size_t k = j;
+      while (k < n && std::isalpha(static_cast<unsigned char>(source[k]))) ++k;
+      const std::string_view dir(source.data() + j, k - j);
+      if (dir == "if" || dir == "ifdef" || dir == "ifndef" || dir == "elif" ||
+          dir == "else" || dir == "endif" || dir == "define" || dir == "undef") {
+        return true;
+      }
+    }
+    i = source.find('\n', i);
+    if (i == std::string::npos) break;
+    ++i;
+  }
+  return false;
+}
+
+std::string stripExtensionDirectives(const std::string &source) {
+  std::string out;
+  out.reserve(source.size());
+  size_t i = 0;
+  const size_t n = source.size();
+  while (i < n) {
+    size_t lineEnd = source.find('\n', i);
+    const size_t next = (lineEnd == std::string::npos) ? n : lineEnd + 1;
+    size_t p = i;
+    while (p < next && (source[p] == ' ' || source[p] == '\t')) ++p;
+    bool isExt = false;
+    if (p < next && source[p] == '#') {
+      size_t j = p + 1;
+      while (j < next && (source[j] == ' ' || source[j] == '\t')) ++j;
+      if (next - j >= 9 && source.compare(j, 9, "extension") == 0 &&
+          (j + 9 == next || !std::isalnum(static_cast<unsigned char>(source[j + 9])))) {
+        isExt = true;
+      }
+    }
+    if (isExt) {
+      if (lineEnd != std::string::npos) out.push_back('\n');
+    } else {
+      out.append(source, i, next - i);
+    }
+    i = next;
+  }
+  return out;
+}
+
+std::string preprocessGlslEsIfNeeded(const std::string &source, ShaderStage stage) {
+  if (!hasConditionalOrMacroDirective(source)) return source;
+  const EShLanguage lang = toGlslangStage(stage);
+  if (lang == EShLangCount) return source;
+  ensureGlslangInitialized();
+
+  const std::string cleaned = stripExtensionDirectives(source);
+  const char *ptr = cleaned.c_str();
+  const int len = static_cast<int>(cleaned.size());
+
+  glslang::TShader shader(lang);
+  shader.setStringsWithLengths(&ptr, &len, 1);
+  shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientOpenGL, 100);
+  shader.setEnvClient(glslang::EShClientOpenGL, glslang::EShTargetOpenGL_450);
+
+  glslang::TShader::ForbidIncluder includer;
+  std::string preprocessed;
+  if (shader.preprocess(GetDefaultResources(), 100, EEsProfile, false, false,
+                        EShMsgOnlyPreprocessor, &preprocessed, includer)) {
+    return preprocessed;
+  }
+  return source;
+}
+
+// Evaluates simple constant integer expressions inside GLSL array brackets, e.g. `4`, `2 + 1`, `2u * 3`.
+struct ConstIntParser {
+  std::string_view s;
+  size_t pos = 0;
+  bool ok = true;
+
+  void skipWs() {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
+  }
+  int64_t parseExpr() {
+    int64_t v = parseTerm();
+    for (;;) {
+      skipWs();
+      if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+        char op = s[pos++];
+        int64_t r = parseTerm();
+        v = (op == '+') ? (v + r) : (v - r);
+      } else {
+        break;
+      }
+    }
+    return v;
+  }
+  int64_t parseTerm() {
+    int64_t v = parseUnary();
+    for (;;) {
+      skipWs();
+      if (pos < s.size() && (s[pos] == '*' || s[pos] == '/')) {
+        char op = s[pos++];
+        int64_t r = parseUnary();
+        if (op == '*') v *= r;
+        else if (r != 0) v /= r;
+        else ok = false;
+      } else {
+        break;
+      }
+    }
+    return v;
+  }
+  int64_t parseUnary() {
+    skipWs();
+    if (pos < s.size() && s[pos] == '+') { ++pos; return parseUnary(); }
+    if (pos < s.size() && s[pos] == '-') { ++pos; return -parseUnary(); }
+    if (pos < s.size() && s[pos] == '(') {
+      ++pos;
+      int64_t v = parseExpr();
+      skipWs();
+      if (pos < s.size() && s[pos] == ')') ++pos;
+      else ok = false;
+      return v;
+    }
+    skipWs();
+    if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) {
+      ok = false;
+      return 0;
+    }
+    size_t start = pos;
+    if (s[pos] == '0' && pos + 1 < s.size() && (s[pos + 1] == 'x' || s[pos + 1] == 'X')) {
+      pos += 2;
+      while (pos < s.size() && std::isxdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+    } else {
+      while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) ++pos;
+    }
+    std::string tok(s.substr(start, pos - start));
+    if (pos < s.size() && (s[pos] == 'u' || s[pos] == 'U')) ++pos;
+    char *end = nullptr;
+    long long val = std::strtoll(tok.c_str(), &end, 0);
+    if (!end || *end != '\0') ok = false;
+    return static_cast<int64_t>(val);
+  }
+};
+
+uint32_t evalArrayDim(std::string_view expr) {
+  ConstIntParser p{expr, 0, true};
+  const int64_t v = p.parseExpr();
+  p.skipWs();
+  if (!p.ok || p.pos != expr.size() || v <= 0 || v > 1024) return 1;
+  return static_cast<uint32_t>(v);
+}
+
+uint32_t multiplyBracketDims(std::string_view text) {
+  uint32_t mult = 1;
+  size_t pos = 0;
+  while ((pos = text.find('[', pos)) != std::string_view::npos) {
+    const size_t end = text.find(']', pos + 1);
+    if (end == std::string_view::npos) break;
+    const uint32_t dim = evalArrayDim(text.substr(pos + 1, end - pos - 1));
+    mult = std::min<uint32_t>(1024u, mult * dim);
+    pos = end + 1;
+  }
+  return mult;
+}
+
+bool isStorageOrQualToken(std::string_view tok) {
+  static constexpr std::string_view kQuals[] = {
+      "in", "out", "inout", "attribute", "varying", "flat", "smooth", "noperspective",
+      "centroid", "sample", "patch", "invariant", "precise", "lowp", "mediump", "highp",
+      "const", "coherent", "volatile", "restrict", "readonly", "writeonly", "uniform", "buffer"};
+  for (auto q : kQuals) {
+    if (tok == q) return true;
+  }
+  return false;
+}
+
+uint32_t baseTypeLocationSlots(std::string_view typeName,
+                               const std::unordered_map<std::string, uint32_t> &structSlots) {
+  if (typeName == "mat2" || typeName == "mat2x2" || typeName == "mat2x3" || typeName == "mat2x4") return 2;
+  if (typeName == "mat3" || typeName == "mat3x2" || typeName == "mat3x3" || typeName == "mat3x4") return 3;
+  if (typeName == "mat4" || typeName == "mat4x2" || typeName == "mat4x3" || typeName == "mat4x4") return 4;
+  if (typeName == "dvec3" || typeName == "dvec4") return 2;
+  if (typeName == "dmat2" || typeName == "dmat2x2") return 2;
+  if (typeName == "dmat2x3" || typeName == "dmat2x4") return 4;
+  if (typeName == "dmat3" || typeName == "dmat3x2") return 3;
+  if (typeName == "dmat3x3" || typeName == "dmat3x4") return 6;
+  if (typeName == "dmat4" || typeName == "dmat4x2") return 4;
+  if (typeName == "dmat4x3" || typeName == "dmat4x4") return 8;
+  auto it = structSlots.find(std::string(typeName));
+  if (it != structSlots.end()) return it->second;
+  return 1;
+}
+
+// Removes leading/embedded `layout(...)` qualifiers from a declaration header.
+std::string stripLayouts(std::string_view decl) {
+  std::string out;
+  out.reserve(decl.size());
+  size_t i = 0;
+  while (i < decl.size()) {
+    if (decl.compare(i, 6, "layout") == 0 &&
+        (i == 0 || !(std::isalnum(static_cast<unsigned char>(decl[i - 1])) || decl[i - 1] == '_'))) {
+      size_t j = i + 6;
+      while (j < decl.size() && std::isspace(static_cast<unsigned char>(decl[j]))) ++j;
+      if (j < decl.size() && decl[j] == '(') {
+        int depth = 1;
+        ++j;
+        while (j < decl.size() && depth > 0) {
+          if (decl[j] == '(') ++depth;
+          else if (decl[j] == ')') --depth;
+          ++j;
+        }
+        i = j;
+        out.push_back(' ');
+        continue;
+      }
+    }
+    out.push_back(decl[i++]);
+  }
+  return out;
+}
+
+uint32_t computeMemberListSlots(std::string_view body,
+                                const std::unordered_map<std::string, uint32_t> &structSlots);
+
+uint32_t computeDeclLocationSlots(std::string_view decl,
+                                  const std::unordered_map<std::string, uint32_t> &structSlots) {
+  const size_t brace = decl.find('{');
+  if (brace != std::string_view::npos) {
+    const size_t close = decl.rfind('}');
+    if (close == std::string_view::npos || close <= brace) return 1;
+    const uint32_t bodySlots = computeMemberListSlots(decl.substr(brace + 1, close - brace - 1), structSlots);
+    const uint32_t tailMult = multiplyBracketDims(decl.substr(close + 1));
+    return std::max(1u, bodySlots * tailMult);
+  }
+  const std::string clean = stripLayouts(decl);
+  const uint32_t arrMult = multiplyBracketDims(clean);
+  std::string typeName;
+  for (size_t i = 0; i < clean.size();) {
+    if (clean[i] == '[') {
+      const size_t end = clean.find(']', i + 1);
+      i = (end == std::string::npos) ? clean.size() : end + 1;
+      continue;
+    }
+    if (std::isalpha(static_cast<unsigned char>(clean[i])) || clean[i] == '_') {
+      const size_t start = i;
+      while (i < clean.size() && (std::isalnum(static_cast<unsigned char>(clean[i])) || clean[i] == '_')) ++i;
+      const std::string_view tok(clean.data() + start, i - start);
+      if (!isStorageOrQualToken(tok)) {
+        typeName = std::string(tok);
+        break;
+      }
+      continue;
+    }
+    ++i;
+  }
+  if (typeName.empty()) return 1;
+  return std::max(1u, baseTypeLocationSlots(typeName, structSlots) * arrMult);
+}
+
+uint32_t computeMemberListSlots(std::string_view body,
+                                const std::unordered_map<std::string, uint32_t> &structSlots) {
+  uint32_t total = 0;
+  size_t pos = 0;
+  while (pos < body.size()) {
+    const size_t semi = body.find(';', pos);
+    const std::string_view part = (semi == std::string_view::npos) ? body.substr(pos) : body.substr(pos, semi - pos);
+    const std::string trimmed = trim(std::string(part));
+    if (!trimmed.empty()) {
+      // Handle comma-separated members inside structs like `vec2 a, b[2];`.
+      size_t cpos = 0;
+      std::vector<std::string> items;
+      int paren = 0, brack = 0;
+      for (size_t i = 0; i < trimmed.size(); ++i) {
+        if (trimmed[i] == '(') ++paren;
+        else if (trimmed[i] == ')' && paren) --paren;
+        else if (trimmed[i] == '[') ++brack;
+        else if (trimmed[i] == ']' && brack) --brack;
+        else if (trimmed[i] == ',' && !paren && !brack) {
+          items.push_back(trim(trimmed.substr(cpos, i - cpos)));
+          cpos = i + 1;
+        }
+      }
+      items.push_back(trim(trimmed.substr(cpos)));
+      if (items.size() <= 1) {
+        total += computeDeclLocationSlots(trimmed, structSlots);
+      } else {
+        // First item has type + declarator; subsequent items inherit the base type.
+        const std::string firstClean = stripLayouts(items[0]);
+        std::string typeTok;
+        uint32_t typeArrMult = 1;
+        size_t i = 0;
+        while (i < firstClean.size()) {
+          if (std::isalpha(static_cast<unsigned char>(firstClean[i])) || firstClean[i] == '_') {
+            const size_t st = i;
+            while (i < firstClean.size() && (std::isalnum(static_cast<unsigned char>(firstClean[i])) || firstClean[i] == '_')) ++i;
+            const std::string_view tok(firstClean.data() + st, i - st);
+            if (!isStorageOrQualToken(tok)) {
+              typeTok = std::string(tok);
+              while (i < firstClean.size() && std::isspace(static_cast<unsigned char>(firstClean[i]))) ++i;
+              if (i < firstClean.size() && firstClean[i] == '[') {
+                size_t end = firstClean.find(']', i + 1);
+                if (end != std::string::npos) {
+                  typeArrMult = evalArrayDim(std::string_view(firstClean).substr(i + 1, end - i - 1));
+                }
+              }
+              break;
+            }
+            continue;
+          }
+          ++i;
+        }
+        const uint32_t base = baseTypeLocationSlots(typeTok, structSlots) * typeArrMult;
+        total += computeDeclLocationSlots(items[0], structSlots);
+        for (size_t k = 1; k < items.size(); ++k) {
+          total += std::max(1u, base * multiplyBracketDims(items[k]));
+        }
+      }
+    }
+    if (semi == std::string_view::npos) break;
+    pos = semi + 1;
+  }
+  return std::max(1u, total);
+}
+
+// Returns true if `decl` is an actual `in`/`out` variable or interface block declaration
+// (as opposed to a bare qualifier like `layout(early_fragment_tests) in;`).
+bool isInterfaceVariableDecl(std::string_view decl) {
+  if (decl.find('{') != std::string_view::npos) return true;
+  const std::string clean = stripLayouts(decl);
+  unsigned nonQualIdents = 0;
+  for (size_t i = 0; i < clean.size();) {
+    if (clean[i] == '[') {
+      const size_t end = clean.find(']', i + 1);
+      i = (end == std::string::npos) ? clean.size() : end + 1;
+      continue;
+    }
+    if (std::isalpha(static_cast<unsigned char>(clean[i])) || clean[i] == '_') {
+      const size_t start = i;
+      while (i < clean.size() && (std::isalnum(static_cast<unsigned char>(clean[i])) || clean[i] == '_')) ++i;
+      const std::string_view tok(clean.data() + start, i - start);
+      if (!isStorageOrQualToken(tok)) ++nonQualIdents;
+      continue;
+    }
+    ++i;
+  }
+  return nonQualIdents >= 2;
+}
+
+// Splits comma-separated non-block varying declarations like `out vec2 v_a, v_b[2];`
+// so each variable receives its own non-overlapping `layout(location = ...)`.
+std::vector<std::string> splitCommaVaryingDecl(const std::string &stmt) {
+  if (stmt.find('{') != std::string::npos || stmt.find(',') == std::string::npos) return {stmt};
+  const size_t semi = stmt.rfind(';');
+  const std::string core = (semi == std::string::npos) ? stmt : stmt.substr(0, semi);
+  std::vector<size_t> commas;
+  int paren = 0, brack = 0;
+  for (size_t i = 0; i < core.size(); ++i) {
+    if (core[i] == '(') ++paren;
+    else if (core[i] == ')' && paren) --paren;
+    else if (core[i] == '[') ++brack;
+    else if (core[i] == ']' && brack) --brack;
+    else if (core[i] == ',' && !paren && !brack) commas.push_back(i);
+  }
+  if (commas.empty()) return {stmt};
+
+  // Prefix is everything up to the first declarator name.
+  const std::string firstPart = trim(core.substr(0, commas[0]));
+  // Find the declarator identifier (last identifier before any `[` or `=` at the tail of firstPart).
+  size_t nameEnd = firstPart.size();
+  while (nameEnd > 0 && std::isspace(static_cast<unsigned char>(firstPart[nameEnd - 1]))) --nameEnd;
+  while (nameEnd > 0 && firstPart[nameEnd - 1] == ']') {
+    const size_t lb = firstPart.rfind('[', nameEnd - 1);
+    if (lb == std::string::npos) break;
+    nameEnd = lb;
+    while (nameEnd > 0 && std::isspace(static_cast<unsigned char>(firstPart[nameEnd - 1]))) --nameEnd;
+  }
+  size_t nameStart = nameEnd;
+  while (nameStart > 0 &&
+         (std::isalnum(static_cast<unsigned char>(firstPart[nameStart - 1])) || firstPart[nameStart - 1] == '_')) {
+    --nameStart;
+  }
+  if (nameStart == 0 || nameStart == nameEnd) return {stmt};
+  const std::string prefix = trim(firstPart.substr(0, nameStart));
+
+  std::vector<std::string> result;
+  result.push_back(firstPart + ";");
+  for (size_t i = 0; i < commas.size(); ++i) {
+    const size_t start = commas[i] + 1;
+    const size_t end = (i + 1 < commas.size()) ? commas[i + 1] : core.size();
+    const std::string decl = trim(core.substr(start, end - start));
+    if (!decl.empty()) result.push_back(prefix + " " + decl + ";");
+  }
+  return result;
+}
+
+// Renames ONLY the vertex entry point `void main()` / `void main(void)` (definition or prototype),
+// leaving identifiers containing `main` (e.g. `u_mainTex`, `mainColor`, `domain`) and struct fields untouched.
+bool renameVertexMainEntry(std::string &stmt) {
+  const size_t brace = stmt.find('{');
+  const std::string_view header(stmt.data(), brace == std::string::npos ? stmt.size() : brace);
+  struct Tok { std::string_view text; size_t pos; };
+  std::vector<Tok> toks;
+  for (size_t i = 0; i < header.size();) {
+    if (std::isspace(static_cast<unsigned char>(header[i]))) { ++i; continue; }
+    if (std::isalpha(static_cast<unsigned char>(header[i])) || header[i] == '_') {
+      const size_t st = i;
+      while (i < header.size() && (std::isalnum(static_cast<unsigned char>(header[i])) || header[i] == '_')) ++i;
+      toks.push_back({header.substr(st, i - st), st});
+      continue;
+    }
+    toks.push_back({header.substr(i, 1), i});
+    ++i;
+  }
+  if (toks.size() < 4) return false;
+  if (toks[0].text != "void" || toks[1].text != "main" || toks[2].text != "(") return false;
+  size_t next = 3;
+  if (next < toks.size() && toks[next].text == "void") ++next;
+  if (next >= toks.size() || toks[next].text != ")") return false;
+  ++next;
+  if (next < toks.size() && toks[next].text == ";") ++next;
+  if (next != toks.size()) return false;
+  stmt.replace(toks[1].pos, 4, "wyvernMain");
+  return true;
+}
+
+bool extractStructDefinition(const std::string &stmt, std::string &nameOut, std::string_view &bodyOut) {
+  const size_t brace = stmt.find('{');
+  if (brace == std::string::npos) return false;
+  const std::string header = trim(stmt.substr(0, brace));
+  if (header.rfind("struct", 0) != 0 ||
+      (header.size() > 6 && (std::isalnum(static_cast<unsigned char>(header[6])) || header[6] == '_'))) {
+    return false;
+  }
+  const std::string name = trim(header.substr(6));
+  if (name.empty()) return false;
+  for (char c : name) {
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) return false;
+  }
+  const size_t close = stmt.rfind('}');
+  if (close == std::string::npos || close <= brace) return false;
+  nameOut = name;
+  bodyOut = std::string_view(stmt).substr(brace + 1, close - brace - 1);
+  return true;
+}
+
 }  // namespace
 
 // The GLES compiler accepts multiple declarations per line and split block
@@ -130,7 +580,9 @@ static std::vector<std::string> statements(const std::string &source) {
       flush();
       const auto end = source.find('\n', i);
       auto directive = trim(source.substr(i, end - i));
-      if (directive.find("version") == std::string::npos && directive.find("extension") == std::string::npos)
+      if (directive.find("version") == std::string::npos &&
+          directive.find("extension") == std::string::npos &&
+          directive.find("line") == std::string::npos)
         parts.push_back(directive);
       if (end == std::string::npos) break;
       i = end;
@@ -142,7 +594,11 @@ static std::vector<std::string> statements(const std::string &source) {
     }
     part += ch;
     if (ch == '{') ++depth;
-    if (ch == '}' && depth && !--depth) flush();
+    if (ch == '}' && depth && !--depth) {
+      const auto brace = part.find('{');
+      const auto cleanHeader = stripLayouts(std::string_view(part).substr(0, brace));
+      if (cleanHeader.find('(') != std::string::npos) flush();
+    }
     if (!depth && ch == ';') flush();
   }
   flush();
@@ -175,15 +631,50 @@ static std::string rewriteImpl(const std::string &source, ShaderStage stage,
       slots[u.name] = base + u.regIndex;
   }
 
-  auto parts = statements(source);
+  const std::string preprocessed = preprocessGlslEsIfNeeded(source, stage);
+  auto rawParts = statements(preprocessed);
+  std::unordered_map<std::string, uint32_t> structSlots;
+  std::vector<std::string> parts;
+  parts.reserve(rawParts.size());
+  for (auto &s : rawParts) {
+    if (s.rfind("precision ", 0) == 0) continue;
+    const auto brace = s.find('{');
+    const auto header = s.substr(0, brace);
+    if (header.find('(') == std::string::npos || header.rfind("layout", 0) == 0) {
+      replaceWord(s, "attribute", "in");
+      replaceWord(s, "varying", stage == ShaderStage::Vertex ? "out" : "in");
+      const auto updatedHeader = s.substr(0, s.find('{'));
+      std::string sname;
+      std::string_view sbody;
+      if (extractStructDefinition(s, sname, sbody)) {
+        structSlots[sname] = computeMemberListSlots(sbody, structSlots);
+      }
+      if (stage != ShaderStage::Compute && brace == std::string::npos &&
+          !containsWord(updatedHeader, "uniform") && !containsWord(updatedHeader, "buffer") &&
+          !containsWord(updatedHeader, "location") &&
+          (containsWord(updatedHeader, "in") || containsWord(updatedHeader, "out")) &&
+          isInterfaceVariableDecl(s)) {
+        for (auto &piece : splitCommaVaryingDecl(s)) {
+          parts.push_back(std::move(piece));
+        }
+        continue;
+      }
+    }
+    parts.push_back(std::move(s));
+  }
+
   std::set<uint32_t> inLocations, outLocations;
   static const std::regex location(R"(\blocation\s*=\s*(\d+))");
   static const std::regex binding(R"(\bbinding\s*=\s*(\d+))");
   for (const auto &s : parts) {
     if (s.rfind("layout", 0) != 0) continue;
     std::smatch m;
-    if (std::regex_search(s, m, location) && !containsWord(s, "uniform"))
-      (containsWord(s, "out") ? outLocations : inLocations).insert(std::strtoul(m[1].str().c_str(), nullptr, 10));
+    if (std::regex_search(s, m, location) && !containsWord(s, "uniform")) {
+      const uint32_t baseLoc = static_cast<uint32_t>(std::strtoul(m[1].str().c_str(), nullptr, 10));
+      const uint32_t slots = computeDeclLocationSlots(s, structSlots);
+      auto &used = containsWord(s, "out") ? outLocations : inLocations;
+      for (uint32_t k = 0; k < slots; ++k) used.insert(baseLoc + k);
+    }
     if (std::regex_search(s, m, binding))
       usedBindings.insert(std::strtoul(m[1].str().c_str(), nullptr, 10));
   }
@@ -191,18 +682,37 @@ static std::string rewriteImpl(const std::string &source, ShaderStage stage,
     while (!used.insert(first).second) ++first;
     return first;
   };
+  auto allocateRange = [](std::set<uint32_t> &used, uint32_t first, uint32_t count) {
+    if (count == 0) count = 1;
+    for (;;) {
+      bool ok = true;
+      for (uint32_t k = 0; k < count; ++k) {
+        if (used.count(first + k)) {
+          ok = false;
+          first += k + 1;
+          break;
+        }
+      }
+      if (ok) {
+        for (uint32_t k = 0; k < count; ++k) used.insert(first + k);
+        return first;
+      }
+    }
+  };
 
   std::string members, body;
+  std::vector<std::pair<std::string, std::string>> structDefs;
   for (auto &s : parts) {
     if (!relaxed && s.rfind("precision ", 0) == 0) continue;
     const auto brace = s.find('{');
     const auto header = s.substr(0, brace);
     if (header.find('(') != std::string::npos && header.rfind("layout", 0) != 0) {
+      if (stage == ShaderStage::Vertex) {
+        renameVertexMainEntry(s);
+      }
       body += s + '\n';
       continue;
     }
-    replaceWord(s, "attribute", "in");
-    replaceWord(s, "varying", stage == ShaderStage::Vertex ? "out" : "in");
     if (containsWord(header, "uniform")) {
       if (brace == std::string::npos && !isOpaqueTypeToken(s)) {
         members += "    " + trim(s.substr(s.find("uniform") + 7)) + "\n";
@@ -227,15 +737,60 @@ static std::string rewriteImpl(const std::string &source, ShaderStage stage,
     } else if (containsWord(header, "buffer")) {
       if (!containsWord(header, "set")) s = "layout(set = 0) " + s;
     } else if (stage != ShaderStage::Compute && !containsWord(header, "location") &&
-               (containsWord(s, "in") || containsWord(s, "out"))) {
-      auto &used = containsWord(s, "in") ? inLocations : outLocations;
-      s = "layout(location = " + std::to_string(allocate(used, 0)) + ") " + s;
+               (containsWord(header, "in") || containsWord(header, "out")) &&
+               isInterfaceVariableDecl(s)) {
+      auto &used = containsWord(header, "in") ? inLocations : outLocations;
+      const uint32_t slotCount = computeDeclLocationSlots(s, structSlots);
+      s = "layout(location = " + std::to_string(allocateRange(used, 0, slotCount)) + ") " + s;
+    } else {
+      std::string sname;
+      std::string_view sbody;
+      if (extractStructDefinition(s, sname, sbody)) {
+        structDefs.emplace_back(std::move(sname), s);
+      }
     }
     body += s + "\n";
   }
 
+  // If any hoisted uniform uses a user-defined struct type, hoist those struct definitions
+  // ahead of `bgfx_Uniforms` (removing their duplicate from `body`).
+  std::string hoistedStructs;
+  if (!members.empty() && !structDefs.empty()) {
+    std::set<std::string> needed;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto &[sname, sdef] : structDefs) {
+        if (needed.count(sname)) continue;
+        bool ref = containsWord(members, sname);
+        if (!ref) {
+          for (const auto &[oname, odef] : structDefs) {
+            if (needed.count(oname) && containsWord(odef, sname)) {
+              ref = true;
+              break;
+            }
+          }
+        }
+        if (ref) {
+          needed.insert(sname);
+          changed = true;
+        }
+      }
+    }
+    if (!needed.empty()) {
+      for (const auto &[sname, sdef] : structDefs) {
+        if (!needed.count(sname)) continue;
+        hoistedStructs += sdef + "\n";
+        const std::string needle = sdef + "\n";
+        const size_t pos = body.find(needle);
+        if (pos != std::string::npos) body.erase(pos, needle.size());
+      }
+    }
+  }
+
   std::ostringstream out;
   out << "#version 450\n";
+  if (!hoistedStructs.empty()) out << hoistedStructs;
   if (!members.empty())
     out << "layout(std140, set = 0, binding = " << uniformBindingForStage(stage)
         << ") uniform bgfx_Uniforms {\n" << members << "};\n";
@@ -327,7 +882,6 @@ static std::string rewriteImpl(const std::string &source, ShaderStage stage,
   if (stage == ShaderStage::Vertex) {
     replaceWord(body, "gl_VertexID", "gl_VertexIndex");
     replaceWord(body, "gl_InstanceID", "gl_InstanceIndex");
-    replaceWord(body, "main", "wyvernMain");
     out << "layout(constant_id = 0) const uint wyvernRotation = 0u;\n";
     body += "\nvoid main() {\n"
             "  wyvernMain();\n"

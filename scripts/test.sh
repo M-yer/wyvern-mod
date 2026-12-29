@@ -74,6 +74,11 @@ scripts/.build/uniform_layout_test
 "$CXX_BIN" "${FLAGS[@]}" -Isrc tests/opt_test.cpp -o scripts/.build/opt_test
 scripts/.build/opt_test
 
+"$CXX_BIN" "${FLAGS[@]}" -pthread -Isrc \
+  tests/material_loader_test.cpp src/loader/material_loader.cpp src/loader/log.cpp src/loader/config.cpp src/boost/boost_config.cpp \
+  -o scripts/.build/material_loader_test
+scripts/.build/material_loader_test
+
 # With NDK Vulkan headers, also run the actual renderer on a host ICD.
 if [[ -n "${NDK:-}" ]]; then
   if [[ -z "${WYVERN_GLSLANG_DIR:-}" && -d ../Wyvern-vkport/src/vk/.build/glslang-15.1.0 ]]; then

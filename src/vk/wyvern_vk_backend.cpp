@@ -1,6 +1,7 @@
 #include "wyvern_vk.h"
 
 #include "device_policy.h"
+#include "../adapter/view_rect.hpp"
 #include "shader_blob.h"
 #include "shader_cache.h"
 #include "shader_compiler.h"
@@ -25,6 +26,7 @@
 #include "descriptors.h"
 #include "uniform_layout.h"
 #include "buffer_copy_barriers.h"
+#include "memory_pool.h"
 
 #include <dlfcn.h>
 #include <exception>
@@ -39,6 +41,7 @@
 #include <functional>
 #include <mutex>
 #include <sstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -231,7 +234,6 @@ struct VkDispatch {
   PFN_vkQueuePresentKHR queuePresentKHR = nullptr;
 
   // Optional (loaded only when advertised)
-  PFN_vkCmdPushDescriptorSetKHR cmdPushDescriptorSetKHR = nullptr;
 
   template <typename Fn>
   bool loadGlobal(Fn &out, const char *name, bool optional = false) {
@@ -324,7 +326,7 @@ struct BufferAllocation {
   VkPipelineStageFlags usedStages = 0;
   uint8_t *mapped = nullptr;
   VkBuffer buffer = VK_NULL_HANDLE;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
+  MemorySlice memory;
 };
 
 struct BufferResource : BufferAllocation {
@@ -473,7 +475,7 @@ struct UniformResource {
 struct TextureResource {
   uint64_t lastUse = 0;
   VkImage image = VK_NULL_HANDLE;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
+  MemorySlice memory;
   VkImageView view = VK_NULL_HANDLE;
   VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
   uint32_t width = 1;
@@ -712,7 +714,7 @@ struct PendingImageOp {
 struct RetiredItem {
   uint64_t serial = 0;
   VkImage image = VK_NULL_HANDLE;
-  VkDeviceMemory memory = VK_NULL_HANDLE;
+  MemorySlice memory;
   VkImageView view = VK_NULL_HANDLE;
   VkFramebuffer fb = VK_NULL_HANDLE;
   VkRenderPass pass = VK_NULL_HANDLE;
@@ -749,6 +751,8 @@ struct CmdStateCache {
 };
 
 struct FrameSync {
+  TextureResource sceneColor{};
+  VkFramebuffer sceneFb = VK_NULL_HANDLE;
   uint64_t serial = 0;
   std::vector<BufferAllocation> retired;
   VkQueryPool timer = VK_NULL_HANDLE;
@@ -758,7 +762,7 @@ struct FrameSync {
   VkFence inFlight = VK_NULL_HANDLE;
   VkDescriptorPool descPool = VK_NULL_HANDLE;
   VkBuffer uboBuffer = VK_NULL_HANDLE;
-  VkDeviceMemory uboMemory = VK_NULL_HANDLE;
+  MemorySlice uboMemory;
   uint8_t *uboMapped = nullptr;
   VkDeviceSize uboOffset = 0;
   std::vector<DescCacheEntry> descCache;
@@ -1295,9 +1299,6 @@ public:
       setLastError("Missing required device extension VK_KHR_swapchain");
       return false;
     }
-    if (caps_.usePushDescriptor && best.probe.hasPushDescriptor) {
-      enabledDevExts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
-    }
 
     VkPhysicalDeviceFeatures enabledFeatures{}, available{};
     vk_.getPhysicalDeviceFeatures(physicalDevice_, &available);
@@ -1463,9 +1464,6 @@ public:
       ok &= vk_.loadDevice(device_, vk_.acquireNextImageKHR, "vkAcquireNextImageKHR");
       ok &= vk_.loadDevice(device_, vk_.queuePresentKHR, "vkQueuePresentKHR");
     }
-    if (caps_.usePushDescriptor && best.probe.hasPushDescriptor) {
-      vk_.loadDevice(device_, vk_.cmdPushDescriptorSetKHR, "vkCmdPushDescriptorSetKHR", true);
-    }
     if (!ok) {
       setLastError("Failed to resolve required Vulkan 1.1 device functions");
       return false;
@@ -1555,16 +1553,9 @@ public:
       if (!createHostVisibleBuffer(kFrameUboCapacity, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 0, true, nullptr, ubo)) {
         return false;
       }
-      void *mapped = nullptr;
-      if (vk_.mapMemory(device_, ubo.memory, 0, kFrameUboCapacity, 0, &mapped) != VK_SUCCESS || !mapped) {
-        vk_.destroyBuffer(device_, ubo.buffer, nullptr);
-        vk_.freeMemory(device_, ubo.memory, nullptr);
-        setLastError("Failed to map per-frame uniform ring buffer");
-        return false;
-      }
       frames_[i].uboBuffer = ubo.buffer;
       frames_[i].uboMemory = ubo.memory;
-      frames_[i].uboMapped = static_cast<uint8_t *>(mapped);
+      frames_[i].uboMapped = ubo.mapped;
       frames_[i].uboOffset = 0;
       frames_[i].descCache.resize(kDescCacheCapacity);
       frames_[i].descCacheGen = 0;
@@ -1679,7 +1670,7 @@ public:
     if (handle == 0xffffu || !data || size == 0) return;
     auto it = storageBuffers_.find(handle);
     if (it == storageBuffers_.end()) return;
-    if (!uploadToBuffer(it->second, offset, size, data)) fail("storage buffer update failed");
+    if (!uploadToBuffer(it->second, offset, size, data)) reject("storage buffer update failed");
   }
 
   void destroyStorageBuffer(uint16_t handle) {
@@ -1783,6 +1774,8 @@ public:
     if (!fog.empty()) logInfo("vk-uniforms:" + fog);
     auto stats = drawStats_;
     drawStats_ = {};
+    stats.memAllocs = memoryAllocations_;
+    stats.memAllocLimit = limits_.maxMemoryAllocationCount;
     return stats;
   }
 
@@ -1793,7 +1786,7 @@ public:
   }
 
   void analyzeFramePasses(const WyvernViewPass *views, uint32_t numViews, bool clearOnly,
-                          bool windowed, int32_t lastBackbufferView) {
+                          bool windowed, int32_t lastBackbufferView, int32_t lastScene) {
     passPlans_.clear();
     depthTexEvents_.clear();
 
@@ -1894,6 +1887,13 @@ public:
           if (auto di = textures_.find(v.blits[j].dst); di != textures_.end() && di->second.isDepth)
             depthTexEvents_.push_back({pt, v.blits[j].dst, true, true, true});
         }
+      }
+      // Scaled world views render into the scene image with fixed load/store ops.
+      if (v.fbh == 0xffff && int32_t(i) <= lastScene) {
+        endPass();
+        for (unsigned j = 0; j < v.numDraws; ++j)
+          recordDepthBindings(v.draws[j], static_cast<uint32_t>(passPlans_.size()), true);
+        continue;
       }
       unsigned first = 0;
       if (!(v.clearFlags & 7)) {
@@ -2228,7 +2228,8 @@ public:
                    uint32_t numViews,
                    bool clearOnly,
                    const float fallbackClearRgba[4],
-                   uint32_t *outDrawsExecuted) {
+                   uint32_t *outDrawsExecuted,
+                   uint32_t sceneWidth = 0, uint32_t sceneHeight = 0) {
     if (outDrawsExecuted) *outDrawsExecuted = 0;
     if (pendingPresent_ && !present()) return false;
     if (swapchain_ && !currentWindow()) return suspend();
@@ -2330,13 +2331,32 @@ public:
       }
     }
 
-    analyzeFramePasses(views, numViews, clearOnly, windowed, lastBackbufferView);
+    // Simple/Fancy draws the world directly to the window. Include its initial
+    // sky/clear and stop before the orthographic HUD. Texture FBOs stay independent.
+    int32_t lastScene = -1;
+    VkExtent2D sceneLogical{sceneWidth, sceneHeight}, sceneExtent = sceneLogical;
+    if (isSwappedRotation(swapchainRotation_)) std::swap(sceneExtent.width, sceneExtent.height);
+    if (canScale_ && sceneWidth && sceneHeight && sceneWidth <= logicalExtent_.width &&
+        sceneHeight <= logicalExtent_.height &&
+        (sceneWidth < logicalExtent_.width || sceneHeight < logicalExtent_.height)) {
+      for (int32_t i = 0; i <= lastBackbufferView; ++i) {
+        const auto &v = views[i];
+        if (v.fbh == 0xffff && v.numDraws && std::abs(v.projMat[15]) < .001f &&
+            std::abs(std::abs(v.projMat[11]) - 1.f) < .001f)
+          lastScene = i;
+      }
+    }
+    if (lastScene >= 0 && !prepareScene(fs, sceneExtent)) lastScene = -1;
+    if (lastScene < 0 && !sceneWidth && fs.sceneFb) releaseScene(fs);
+
+    analyzeFramePasses(views, numViews, clearOnly, windowed, lastBackbufferView, lastScene);
     size_t passPlanCursor = 0;
 
     // Active render-pass tracker: keeps a pass open across consecutive views targeting the same
     // framebuffer and folds full clears into the render pass loadOp.
     bool rpActive = false;
-    uint16_t rpFbh = 0xfffeu;
+    VkFramebuffer activeFb = VK_NULL_HANDLE;
+    bool sceneDrawn = false, sceneResolved = false;
     int32_t rpLastView = -1;
     OffscreenFbResource *rpOff = nullptr;
     bool backbufferCleared = false;
@@ -2354,7 +2374,7 @@ public:
       vk_.cmdEndRenderPass(fs.cmd);
       if (rpOff) resolveMips(fs.cmd, *rpOff);
       rpActive = false;
-      rpFbh = 0xfffeu;
+      activeFb = VK_NULL_HANDLE;
       rpLastView = -1;
       rpOff = nullptr;
       cmdState.reset();
@@ -2363,7 +2383,7 @@ public:
     auto beginPassFor = [&](int32_t viewIdx, uint16_t fbh, const Target &target, OffscreenFbResource *off,
                             const WyvernViewPass *clearView) -> FoldedClears {
       FoldedClears folded{};
-      if (rpActive && rpFbh == fbh) {
+      if (rpActive && activeFb == target.fb) {
         if (viewIdx >= 0 && rpLastView != viewIdx) {
           ++drawStats_.passesMerged;
           rpLastView = viewIdx;
@@ -2371,18 +2391,40 @@ public:
         return folded;
       }
       endActivePass();
+      const bool scene = fs.sceneFb && target.fb == fs.sceneFb;
       const PassPlan *plan = nullptr;
-      if (passPlanCursor < passPlans_.size() && passPlans_[passPlanCursor].fbh == fbh) {
+      if (!scene && passPlanCursor < passPlans_.size() && passPlans_[passPlanCursor].fbh == fbh) {
         plan = &passPlans_[passPlanCursor++];
       }
       VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
       VkClearValue clears[18]{};
-      if (fbh == 0xffff) {
+      if (scene) {
+        // Sampled by the upscale blit, so it stays in COLOR_ATTACHMENT and always stores.
+        const bool first = !sceneDrawn;
+        const VkImageAspectFlags asp = aspects(depthFormat_);
+        const uint8_t load = first ? kLoadClear : kLoadLoad;
+        const uint32_t key = makeSwapchainPassKey(
+            load, false, first, (asp & VK_IMAGE_ASPECT_DEPTH_BIT) ? load : kLoadDontCare, kStoreStore,
+            (asp & VK_IMAGE_ASPECT_STENCIL_BIT) ? load : kLoadDontCare, kStoreStore);
+        rp.renderPass = getOrCreateSwapchainPass(key);
+        rp.framebuffer = target.fb;
+        rp.renderArea.extent = target.extent;
+        if (first) {
+          std::copy_n(fallbackClearRgba ? fallbackClearRgba : clearColor_, 4, clears[0].color.float32);
+          clears[1].depthStencil = {1.0f, 0};
+          rp.clearValueCount = 2;
+          rp.pClearValues = clears;
+          sceneDrawn = true;
+        }
+        auditBegunSwapchainPass(key);
+      } else if (fbh == 0xffff) {
         const VkImageAspectFlags dsAsp = aspects(depthFormat_);
         const bool isFirst = !backbufferCleared;
         const bool finalPresent = plan ? plan->isLastBbPass : true;
         const bool foldColor = plan && clearView && (plan->fullClearColorMask & 1u) != 0;
-        const uint8_t colorLoad = (isFirst || foldColor) ? kLoadClear : kLoadLoad;
+        // After an upscale the colour is already there; only depth/stencil start fresh.
+        const bool clearsColor = isFirst && !sceneResolved;
+        const uint8_t colorLoad = (clearsColor || foldColor) ? kLoadClear : kLoadLoad;
         const uint8_t depthLoad =
             plan ? plan->depthLoad
                  : ((dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) ? (isFirst ? kLoadClear : kLoadLoad) : kLoadDontCare);
@@ -2393,7 +2435,7 @@ public:
                  : ((dsAsp & VK_IMAGE_ASPECT_STENCIL_BIT) ? (isFirst ? kLoadClear : kLoadLoad) : kLoadDontCare);
         const uint8_t stencilStore =
             plan ? plan->stencilStore : ((dsAsp & VK_IMAGE_ASPECT_STENCIL_BIT) ? kStoreStore : kStoreDontCare);
-        const uint32_t key = makeSwapchainPassKey(colorLoad, finalPresent, isFirst,
+        const uint32_t key = makeSwapchainPassKey(colorLoad, finalPresent, clearsColor,
                                                   depthLoad, depthStore, stencilLoad, stencilStore);
         rp.renderPass = getOrCreateSwapchainPass(key);
         rp.framebuffer = framebuffers_[imageIdx];
@@ -2492,7 +2534,7 @@ public:
       vk_.cmdBeginRenderPass(fs.cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
       ++drawStats_.renderPasses;
       rpActive = true;
-      rpFbh = fbh;
+      activeFb = target.fb;
       rpLastView = viewIdx;
       rpOff = off;
       cmdState.reset();
@@ -2512,17 +2554,46 @@ public:
       }
     };
 
+    auto resolveScene = [&] {
+      if (!sceneDrawn || sceneResolved) return;
+      endActivePass();
+      VkImage dst = swapchainImages_[imageIdx];
+      transitionImageRaw(fs.cmd, fs.sceneColor.image, swapchainFormat_, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, 1);
+      // Source stage TRANSFER chains this transition behind the acquire semaphore wait.
+      VkImageMemoryBarrier acquired{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+      acquired.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      acquired.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      acquired.srcQueueFamilyIndex = acquired.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      acquired.image = dst;
+      acquired.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+      vk_.cmdPipelineBarrier(fs.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &acquired);
+      VkImageBlit blit{};
+      blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      blit.srcOffsets[1] = {int32_t(sceneExtent.width), int32_t(sceneExtent.height), 1};
+      blit.dstOffsets[1] = {int32_t(swapchainExtent_.width), int32_t(swapchainExtent_.height), 1};
+      vk_.cmdBlitImage(fs.cmd, fs.sceneColor.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+      transitionImageRaw(fs.cmd, dst, swapchainFormat_, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+      sceneResolved = true;
+    };
+
     uint32_t executed = 0;
     for (uint32_t i = 0; !clearOnly && i < numViews; ++i) {
       ++currentViewSeq_;
       const auto &v = views[i];
-      if ((v.numBlits && !v.blits) || (v.numDraws && !v.draws)) return fail("missing frame data");
-      for (unsigned j = 0; j < v.numDraws; ++j)
-        if (v.draws[j].numBindings && !v.draws[j].bindings) return fail("missing draw bindings");
+      if ((v.numBlits && !v.blits) || (v.numDraws && !v.draws) ||
+          std::any_of(v.draws, v.draws + v.numDraws,
+                      [](const WyvernDrawCall &d) { return d.numBindings && !d.bindings; })) {
+        reject("missing frame data");
+        continue;
+      }
       if (v.numBlits) {
         endActivePass();
         for (uint32_t j = 0; j < v.numBlits; ++j)
-          if (!recordBlit(fs.cmd, v.blits[j])) return fail("invalid texture blit");
+          if (!recordBlit(fs.cmd, v.blits[j])) reject("invalid texture blit");
       }
       ViewMatCache vmc{};
       vmc.init(v);
@@ -2533,19 +2604,34 @@ public:
           endActivePass();
           const auto &draw = v.draws[first++];
           if (draw.applyUniforms) draw.applyUniforms(this, draw);
-          if (!dispatch(fs, v, vmc, draw)) return fail("compute dispatch failed");
+          if (failedPrograms_.count(draw.program)) {
+            ++drawStats_.pipeline;
+            ++drawStats_.rejected;
+            continue;
+          }
+          if (!dispatch(fs, v, vmc, draw)) reject("compute dispatch failed");
+          if (deviceRemoved_) return false;
         }
         if (first == v.numDraws) continue;
       }
       Target target{};
       OffscreenFbResource *off = nullptr;
-      if (v.fbh == 0xffff) {
+      const bool scene = v.fbh == 0xffff && int32_t(i) <= lastScene;
+      if (v.fbh == 0xffff && !scene && sceneDrawn && !sceneResolved) resolveScene();
+      if (scene) {
+        target = {resumePass_, fs.sceneFb, sceneExtent, depthFormat_, 1, VK_SAMPLE_COUNT_1_BIT,
+                  false, sceneLogical, swapchainRotation_};
+      } else if (v.fbh == 0xffff) {
         if (!windowed) return fail("no backbuffer");
         target = {resumePass_, framebuffers_[imageIdx], swapchainExtent_, depthFormat_, 1,
                   VK_SAMPLE_COUNT_1_BIT, false, logicalExtent_, swapchainRotation_};
       } else {
         auto it = offscreenFbs_.find(v.fbh);
-        if (it == offscreenFbs_.end() || !prepareTarget(it->second)) return fail("invalid framebuffer");
+        if (it == offscreenFbs_.end() || !prepareTarget(it->second)) {
+          if (deviceRemoved_) return false;
+          reject("invalid framebuffer");
+          continue;
+        }
         // Rebuilding a multisampled target queues layout transitions this frame's pass depends on.
         if (!pendingImageOps_.empty()) {
           endActivePass();
@@ -2561,7 +2647,15 @@ public:
         target.logicalExtent = target.extent;
         target.rotation = SurfaceRotation::Identity;
       }
-      const auto &r = v.rect;
+      auto rasterCoords = [&](const uint16_t input[4]) {
+        std::array<uint16_t, 4> result;
+        std::copy_n(input, 4, result.begin());
+        if (scene)
+          adapter::scaleBackbufferRect(result.data(), logicalExtent_.width, logicalExtent_.height,
+                                       sceneWidth, sceneHeight);
+        return result;
+      };
+      const auto r = rasterCoords(v.rect);
       if (r[0] >= target.logicalExtent.width || r[1] >= target.logicalExtent.height) {
         for (unsigned j = first; j < v.numDraws; ++j)
           if (!v.draws[j].compute) ++drawStats_.clipped;
@@ -2612,13 +2706,19 @@ public:
         }
       }
 
-      if (v.scissor[2] || v.scissor[3]) rect = intersect(rect, v.scissor);
+      if (v.scissor[2] || v.scissor[3]) rect = intersect(rect, rasterCoords(v.scissor).data());
       for (uint32_t j = first; j < v.numDraws; ++j) {
         const auto &draw = v.draws[j];
         if (draw.applyUniforms) draw.applyUniforms(this, draw);
         if (draw.compute) {
           endActivePass();
-          if (!dispatch(fs, v, vmc, draw)) return fail("compute dispatch failed");
+          if (failedPrograms_.count(draw.program)) {
+            ++drawStats_.pipeline;
+            ++drawStats_.rejected;
+            continue;
+          }
+          if (!dispatch(fs, v, vmc, draw)) reject("compute dispatch failed");
+          if (deviceRemoved_) return false;
           continue;
         }
         // Keep view clears and uniform replay even for empty draws. Indirect
@@ -2630,24 +2730,20 @@ public:
           ++drawStats_.empty;
           continue;
         }
-        const auto sc = draw.hasScissor ? intersect(rect, draw.scissor) : rect;
+        const auto sc = draw.hasScissor ? intersect(rect, rasterCoords(draw.scissor).data()) : rect;
         if (!sc.extent.width || !sc.extent.height) {
           ++drawStats_.clipped;
           continue;
         }
-        if (off) {
-          for (unsigned b = 0; b < draw.numBindings; ++b)
-            for (const auto &a : off->attachments)
-              if (draw.bindings[b].type == 3 && a.handle.idx == draw.bindings[b].handle)
-                return fail("attachment feedback loop");
-        }
         beginPassFor(static_cast<int32_t>(i), v.fbh, target, off, nullptr);
         ensureViewport(viewport);
+        activeTarget_ = off;
         if (recordDrawCall(fs, v, vmc, draw, rasterRect(sc), target, cmdState)) ++executed;
         else ++drawStats_.rejected;
+        activeTarget_ = nullptr;
         if (deviceRemoved_) return false;
       }
-      if (static_cast<int32_t>(i) == lastBackbufferView) {
+      if (!scene && static_cast<int32_t>(i) == lastBackbufferView) {
         if (caps_.fpsOverlay) {
           beginPassFor(static_cast<int32_t>(i), v.fbh, target, off, nullptr);
           recordFpsOverlay(fs.cmd);
@@ -2655,6 +2751,7 @@ public:
         drewOverlay = true;
       }
     }
+    resolveScene();
     if (windowed && !backbufferCleared) {
       Target bbTarget{resumePass_, framebuffers_[imageIdx], swapchainExtent_, depthFormat_, 1,
                       VK_SAMPLE_COUNT_1_BIT, false, logicalExtent_, swapchainRotation_};
@@ -2676,6 +2773,7 @@ public:
       return fail("frame recording failed");
 
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (sceneResolved) waitStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.waitSemaphoreCount = windowed;
@@ -2752,10 +2850,8 @@ public:
                              0, 0, nullptr, 0, nullptr, 1, &b);
     });
     if (ok) {
-      void *mapped = nullptr;
-      ok = vk_.mapMemory(device_, staging.memory, 0, bytes, 0, &mapped) == VK_SUCCESS && mapped;
-      if (ok) {
-        const auto *src = static_cast<const uint8_t *>(mapped);
+      {
+        const uint8_t *src = staging.mapped;
         auto *dst = static_cast<uint8_t *>(outRgba);
         auto copyPx = [&](uint8_t *d, const uint8_t *s) {
           d[0] = bgra ? s[2] : s[0];
@@ -2783,11 +2879,10 @@ public:
             }
           }
         }
-        vk_.unmapMemory(device_, staging.memory);
       }
     }
     vk_.destroyBuffer(device_, staging.buffer, nullptr);
-    vk_.freeMemory(device_, staging.memory, nullptr);
+    freeSlice(staging.memory);
     return ok;
   }
 
@@ -2979,7 +3074,7 @@ public:
     if (it == indexBuffers_.end()) return;
     const uint32_t copyBytes = std::min<uint32_t>(_size, _mem->size);
     if (copyBytes && !uploadToBuffer(it->second, _offset, copyBytes, _mem->data))
-      fail("dynamic buffer update failed");
+      reject("dynamic buffer update failed");
   }
 
   void destroyDynamicIndexBuffer(bgfx::IndexBufferHandle _handle) override { destroyIndexBuffer(_handle); }
@@ -3002,10 +3097,40 @@ public:
     if (it == vertexBuffers_.end()) return;
     const uint32_t copyBytes = std::min<uint32_t>(_size, _mem->size);
     if (copyBytes && !uploadToBuffer(it->second, _offset, copyBytes, _mem->data))
-      fail("dynamic buffer update failed");
+      reject("dynamic buffer update failed");
   }
 
   void destroyDynamicVertexBuffer(bgfx::VertexBufferHandle _handle) override { destroyVertexBuffer(_handle); }
+
+  void logShaderFailureOnce(uint64_t hash, uint16_t handle, const std::string &why) {
+    char prefix[96];
+    std::snprintf(prefix, sizeof(prefix), "shader skipped (handle=%u hash=%016llx): ",
+                  handle, static_cast<unsigned long long>(hash));
+    const std::string msg = prefix + why;
+    gLastError = msg;
+    if (!shaderErrorLogged_.insert(hash).second) return;
+#if defined(__ANDROID__)
+    status::setError(msg.c_str());
+    __android_log_print(ANDROID_LOG_ERROR, "WyvernVK", "%s", msg.c_str());
+#else
+    std::fprintf(stderr, "[WyvernVK ERROR] %s\n", msg.c_str());
+#endif
+  }
+
+  void logProgramFailureOnce(uint64_t key, uint16_t handle, uint16_t vsh, uint16_t fsh, const std::string &why) {
+    char prefix[96];
+    std::snprintf(prefix, sizeof(prefix), "program skipped (prog=%u vs=%u fs=%u): ",
+                  handle, vsh, fsh);
+    const std::string msg = prefix + why;
+    gLastError = msg;
+    if (!programErrorLogged_.insert(key).second) return;
+#if defined(__ANDROID__)
+    status::setError(msg.c_str());
+    __android_log_print(ANDROID_LOG_ERROR, "WyvernVK", "%s", msg.c_str());
+#else
+    std::fprintf(stderr, "[WyvernVK ERROR] %s\n", msg.c_str());
+#endif
+  }
 
   void createShader(bgfx::ShaderHandle _handle, const bgfx::Memory *_mem) override {
     if (!bgfx::isValid(_handle) || !_mem || !_mem->data || _mem->size == 0) {
@@ -3014,23 +3139,27 @@ public:
     }
     destroyShader(_handle);
 
+    const uint64_t rawHash = hashBytes64(_mem->data, _mem->size);
     CompiledShader compiled{};
     std::string err;
     if (!compileBgfxShaderBlob(_mem->data, _mem->size, shaderCache_.isEnabled() ? &shaderCache_ : nullptr, compiled, err)) {
-      fail(("createShader failed: " + err).c_str());
+      failedShaders_.insert(_handle.idx);
+      logShaderFailureOnce(rawHash, _handle.idx, "createShader failed: " + err);
       return;
     }
 
     ShaderResource sr{};
     if (!reflectBindings(compiled, sr.bindings, sr.inputs)) {
-      fail("unsupported SPIR-V descriptor declaration");
+      failedShaders_.insert(_handle.idx);
+      logShaderFailureOnce(compiled.blobHash, _handle.idx, "unsupported SPIR-V descriptor declaration");
       return;
     }
     sr.translated = !compiled.wasPrecompiledSpirv;
     parseUniformBlock(compiled.spirv, sr.ublock);
     if (sr.translated && compiled.stage != ShaderStage::Compute &&
         !readVaryings(compiled.spirv, compiled.stage, sr.varyings)) {
-      fail("invalid shader varying declaration");
+      failedShaders_.insert(_handle.idx);
+      logShaderFailureOnce(compiled.blobHash, _handle.idx, "invalid shader varying declaration");
       return;
     }
     sr.usesFragCoord = compiled.usesFragCoord;
@@ -3043,7 +3172,9 @@ public:
     VkShaderModule mod = VK_NULL_HANDLE;
     const VkResult vr = vk_.createShaderModule(device_, &smci, nullptr, &mod);
     if (vr != VK_SUCCESS) {
-      fail("vkCreateShaderModule failed");
+      failedShaders_.insert(_handle.idx);
+      logShaderFailureOnce(compiled.blobHash, _handle.idx,
+                           std::string("vkCreateShaderModule failed: ") + vkResultName(vr));
       return;
     }
 
@@ -3075,6 +3206,7 @@ public:
 
   void destroyShader(bgfx::ShaderHandle _handle) override {
     if (!bgfx::isValid(_handle)) return;
+    failedShaders_.erase(_handle.idx);
     auto it = shaders_.find(_handle.idx);
     if (it != shaders_.end()) {
       if (it->second.module != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
@@ -3099,18 +3231,24 @@ public:
     const bool hasVsh = bgfx::isValid(_vsh) && hasShader(_vsh);
     const bool hasFsh = !bgfx::isValid(_fsh) || hasShader(_fsh);
     if (!hasVsh || !hasFsh) {
-      fail("createProgram missing compiled shader");
+      failedPrograms_.insert(_handle.idx);
+      const uint64_t key = (1ull << 63) | (static_cast<uint64_t>(_vsh.idx) << 16) | _fsh.idx;
+      logProgramFailureOnce(key, _handle.idx, _vsh.idx, _fsh.idx, "createProgram missing compiled shader");
       return;
     }
-    auto &p = programs_[_handle.idx];
+    ProgramResource p{};
     p.vsh = _vsh;
     p.fsh = _fsh;
     auto &first = shaders_.at(_vsh.idx);
     const bool compute = first.stage == ShaderStage::Compute;
+    const uint64_t progKey =
+        (first.blobHash * 1099511628211ull) ^
+        (bgfx::isValid(_fsh) ? shaders_.at(_fsh.idx).blobHash : 0x9e3779b97f4a7c15ull);
     if (compute ? (!deviceInfo_.compute || bgfx::isValid(_fsh))
                 : (first.stage != ShaderStage::Vertex || !bgfx::isValid(_fsh) ||
                    shaders_.at(_fsh.idx).stage != ShaderStage::Fragment)) {
-      fail("invalid shader stages or queue");
+      failedPrograms_.insert(_handle.idx);
+      logProgramFailureOnce(progKey, _handle.idx, _vsh.idx, _fsh.idx, "invalid shader stages or queue");
       return;
     }
     p.bindings = first.bindings;
@@ -3121,7 +3259,8 @@ public:
         std::vector<uint32_t> patched;
         std::string error;
         if (!linkVaryings(first.varyings, frag.varyings, first.vertexWords, patched, error)) {
-          fail(error.c_str());
+          failedPrograms_.insert(_handle.idx);
+          logProgramFailureOnce(progKey, _handle.idx, _vsh.idx, _fsh.idx, error);
           return;
         }
         if (!patched.empty()) {
@@ -3129,7 +3268,10 @@ public:
           info.codeSize = patched.size() * sizeof(uint32_t);
           info.pCode = patched.data();
           if (vk_.createShaderModule(device_, &info, nullptr, &p.linkedVertex) != VK_SUCCESS) {
-            fail("linked vertex module creation failed");
+            releaseProgram(p);
+            failedPrograms_.insert(_handle.idx);
+            logProgramFailureOnce(progKey, _handle.idx, _vsh.idx, _fsh.idx,
+                                  "linked vertex module creation failed");
             return;
           }
         }
@@ -3157,7 +3299,9 @@ public:
     layout.pSetLayouts = &p.set;
     if (vk_.createDescriptorSetLayout(device_, &set, nullptr, &p.set) != VK_SUCCESS ||
         vk_.createPipelineLayout(device_, &layout, nullptr, &p.layout) != VK_SUCCESS) {
-      fail("program layout creation failed");
+      releaseProgram(p);
+      failedPrograms_.insert(_handle.idx);
+      logProgramFailureOnce(progKey, _handle.idx, _vsh.idx, _fsh.idx, "program layout creation failed");
       return;
     }
     if (compute) {
@@ -3168,13 +3312,16 @@ public:
       ci.stage.module = first.module;
       ci.stage.pName = "main";
       if (vk_.createComputePipelines(device_, pipelineCache_, 1, &ci, nullptr, &p.compute) != VK_SUCCESS) {
-        fail("compute pipeline creation failed");
+        releaseProgram(p);
+        failedPrograms_.insert(_handle.idx);
+        logProgramFailureOnce(progKey, _handle.idx, _vsh.idx, _fsh.idx, "compute pipeline creation failed");
         return;
       }
     }
     p.samplerUniformHandles.assign(p.bindings.size(), 0xffffu);
     p.samplerResolveVersion = 0;
     p.valid = true;
+    programs_[_handle.idx] = std::move(p);
   }
 
   void releaseProgram(ProgramResource &p) {
@@ -3185,6 +3332,8 @@ public:
   }
 
   void destroyProgram(bgfx::ProgramHandle handle) override {
+    failedPrograms_.erase(handle.idx);
+    pipelineLogged_.erase(handle.idx);
     auto it = programs_.find(handle.idx);
     if (it == programs_.end()) return;
     ++descriptorEpoch_;
@@ -3236,12 +3385,12 @@ public:
     uint32_t magic = 0, bgfxFmt = 0;
     if (_mem && _mem->data && _mem->size >= 28) std::memcpy(&magic, _mem->data, 4);
     if (magic != kTexChunkMagic) {
-      fail("expected TEX container");
+      reject("expected TEX container");
       return nullptr;
     }
     std::memcpy(&bgfxFmt, _mem->data + 4, 4);
     if (bgfxFmt >= std::size(formats) || !formats[bgfxFmt].bytes) {
-      fail("unknown texture ID");
+      reject("unknown texture ID");
       return nullptr;
     }
     uint32_t width, height, depth, numLayers, numMips;
@@ -3291,7 +3440,7 @@ public:
       tex.bytesPerPixel = 4;
     }
     if (!(tex.features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) || numMips > 16) {
-      fail("texture format or mip count unsupported");
+      reject("texture format or mip count unsupported");
       return nullptr;
     }
     const unsigned skip = std::min<unsigned>(_skip, numMips - 1);
@@ -3301,7 +3450,7 @@ public:
     tex.numMips = numMips - skip;
     tex.numLayers = numLayers * (tex.cube ? 6 : 1);
     if (!createTextureImage(tex, nullptr, 0)) {
-      fail("texture allocation failed");
+      reject("texture allocation failed");
       return nullptr;
     }
     textures_[_handle.idx] = tex;
@@ -3314,7 +3463,7 @@ public:
           if (bytes > pixelSize - offset ||
               (m >= skip && !upload(textures_[_handle.idx], pixelData + offset, bytes, m - skip, layer, 0, 0, 0, w, h, d, 0, false))) {
             destroyTexture(_handle);
-            fail("invalid texture data or failed mip upload");
+            reject("invalid texture data or failed mip upload");
             return nullptr;
           }
           offset += bytes;
@@ -3337,13 +3486,23 @@ public:
     if (side >= (t.cube ? 6 : 1) ||
         !upload(t, mem->data, mem->size, mip, layer, r.m_x, r.m_y, t.depth > 1 ? z : 0, r.m_width, r.m_height,
                 std::max<unsigned>(1, depth), pitch))
-      fail("invalid texture update");
+      reject("invalid texture update");
   }
 
   void updateTextureEnd() override {}
+  // Unrecoverable: the adapter ends the Vulkan session and the game falls back to OpenGL.
   bool fail(const char *why) {
     setLastError(why);
     deviceRemoved_ = true;
+    return false;
+  }
+
+  // GL ignores or tolerates a bad resource, draw or copy, so one of them must never take the renderer
+  // down: skip it and log each reason once.
+  std::set<std::string> rejectsLogged_;
+  bool reject(const char *why) {
+    if (rejectsLogged_.size() < 64 && rejectsLogged_.insert(why).second)
+      setLastError(std::string("skipped: ") + why);
     return false;
   }
 
@@ -3671,7 +3830,7 @@ public:
         cancelPendingImageOps(tex.image);
         if (tex.view) vk_.destroyImageView(device_, tex.view, nullptr);
         if (tex.image) vk_.destroyImage(device_, tex.image, nullptr);
-        if (tex.memory) vk_.freeMemory(device_, tex.memory, nullptr);
+        if (tex.memory) freeSlice(tex.memory);
       }
     }
     off.passVariants.clear();
@@ -3859,9 +4018,16 @@ public:
     return pass;
   }
 
+  // A failed attempt drops its partial views, or every later attempt would fail on the leftovers.
   bool prepareTarget(OffscreenFbResource &off) {
+    if (off.target.fb) return true;
+    if (buildTarget(off)) return true;
+    releaseTarget(off, false);
+    return false;
+  }
+
+  bool buildTarget(OffscreenFbResource &off) {
     Target &t = off.target;
-    if (t.fb) return true;
     if (off.attachments.empty()) return false;
     // The fork stores RT sample count in bits 12..14. Vulkan 1.1 has no depth resolve.
     // Keep depth-backed targets single-sampled so later depth sampling remains valid.
@@ -4055,14 +4221,10 @@ public:
                                    &region);
           transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         })) {
-      void *mapped = nullptr;
-      if (vk_.mapMemory(device_, staging.memory, 0, size, 0, &mapped) == VK_SUCCESS) {
-        std::memcpy(dest, mapped, size);
-        vk_.unmapMemory(device_, staging.memory);
-      }
+      std::memcpy(dest, staging.mapped, size);
     }
     vk_.destroyBuffer(device_, staging.buffer, nullptr);
-    vk_.freeMemory(device_, staging.memory, nullptr);
+    freeSlice(staging.memory);
   }
 
   void resizeTexture(bgfx::TextureHandle _handle, uint16_t _width, uint16_t _height, uint8_t _numMips,
@@ -4073,17 +4235,18 @@ public:
     TextureResource next = it->second;
     next.storageViews = {};
     next.image = VK_NULL_HANDLE;
-    next.memory = VK_NULL_HANDLE;
+    next.memory = {};
     next.view = VK_NULL_HANDLE;
     next.width = _width;
     next.height = _height;
     next.numLayers = std::max<uint32_t>(1u, _numLayers) * (next.cube ? 6 : 1);
     next.numMips = std::max<unsigned>(1, _numMips);
+    next.mipMask = 0;  // the new image has no uploaded levels
     destroyTexture(_handle);
     if (createTextureImage(next, nullptr, 0)) {
       textures_[_handle.idx] = next;
     } else
-      fail("texture resize failed");
+      reject("texture resize failed");
   }
 
   void overrideInternal(bgfx::TextureHandle _handle, uintptr_t _ptr) override {
@@ -4125,7 +4288,7 @@ public:
           }
         }
         if (it->second.view != VK_NULL_HANDLE || it->second.image != VK_NULL_HANDLE ||
-            it->second.memory != VK_NULL_HANDLE) {
+            it->second.memory) {
           RetiredItem item{};
           item.serial = serial;
           item.view = it->second.view;
@@ -4139,7 +4302,7 @@ public:
           if (iv) vk_.destroyImageView(device_, iv, nullptr);
         if (it->second.view != VK_NULL_HANDLE) vk_.destroyImageView(device_, it->second.view, nullptr);
         if (it->second.image != VK_NULL_HANDLE) vk_.destroyImage(device_, it->second.image, nullptr);
-        if (it->second.memory != VK_NULL_HANDLE) vk_.freeMemory(device_, it->second.memory, nullptr);
+        if (it->second.memory) freeSlice(it->second.memory);
       }
     }
     textures_.erase(it);
@@ -4153,7 +4316,7 @@ public:
     // GL framebuffer setup at 0x135ca97c skips invalid entries.
     for (unsigned i = 0; i < _num; ++i)
       if (bgfx::isValid(_attachment[i].handle)) fb.attachments.push_back(_attachment[i]);
-    if (fb.attachments.empty() || !prepareTarget(fb)) fail("createFramebuffer failed");
+    if (fb.attachments.empty() || !prepareTarget(fb)) reject("createFramebuffer failed");
   }
 
   // Window handles are resolved by the adapter against the attached game window.
@@ -4247,6 +4410,61 @@ private:
     return UINT32_MAX;
   }
 
+  // Host blocks hold only buffers and the others only optimal-tiling images, so bufferImageGranularity
+  // never applies.
+  bool allocateSlice(const VkMemoryRequirements &mr, uint32_t type, bool host, bool pooled, MemorySlice &out) {
+    const VkDeviceSize blockSize = host ? kHostBlockBytes : kImageBlockBytes;
+    pooled = pooled && mr.size <= blockSize / 4;
+    if (pooled) {
+      for (const auto &b : memoryBlocks_) {
+        VkDeviceSize offset = 0;
+        if (b->type != type || b->host != host || !b->ranges.allocate(mr.size, mr.alignment, offset)) continue;
+        out = {b->memory, offset, mr.size, host ? b->mapped + offset : nullptr, b.get()};
+        return true;
+      }
+    }
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.memoryTypeIndex = type;
+    mai.allocationSize = pooled ? blockSize : mr.size;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult result = vk_.allocateMemory(device_, &mai, nullptr, &memory);
+    if (result != VK_SUCCESS && pooled) {  // no room for a whole block: take just what is needed
+      pooled = false;
+      mai.allocationSize = mr.size;
+      result = vk_.allocateMemory(device_, &mai, nullptr, &memory);
+    }
+    if (result != VK_SUCCESS) return false;
+    void *mapped = nullptr;
+    if (host && (vk_.mapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped)) {
+      vk_.freeMemory(device_, memory, nullptr);
+      return false;
+    }
+    ++memoryAllocations_;
+    out = {memory, 0, mr.size, static_cast<uint8_t *>(mapped), nullptr};
+    if (pooled) {
+      memoryBlocks_.push_back(std::make_unique<MemoryBlock>(
+          MemoryBlock{memory, type, host, out.mapped, RangeAllocator(blockSize)}));
+      out.block = memoryBlocks_.back().get();
+      out.block->ranges.allocate(mr.size, mr.alignment, out.offset);
+    }
+    return true;
+  }
+
+  void freeSlice(const MemorySlice &slice) {
+    if (!slice) return;
+    if (slice.block) {
+      slice.block->ranges.release(slice.offset, slice.size);
+      if (!slice.block->ranges.empty()) return;
+      const auto same = [&](const auto &b) { return b->type == slice.block->type && b->host == slice.block->host; };
+      // Keep one empty block per kind so a single buffer coming and going does not hit the driver.
+      if (std::count_if(memoryBlocks_.begin(), memoryBlocks_.end(), same) == 1) return;
+      memoryBlocks_.erase(std::find_if(memoryBlocks_.begin(), memoryBlocks_.end(),
+                                       [&](const auto &b) { return b.get() == slice.block; }));
+    }
+    vk_.freeMemory(device_, slice.memory, nullptr);  // also unmaps
+    --memoryAllocations_;
+  }
+
   bool createHostVisibleBuffer(VkDeviceSize size,
                                VkBufferUsageFlags usage,
                                uint16_t flags,
@@ -4280,22 +4498,17 @@ private:
       return false;
     }
 
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = memType;
-
-    if (vk_.allocateMemory(device_, &mai, nullptr, &out.memory) != VK_SUCCESS) {
+    if (!allocateSlice(mr, memType, true, true, out.memory)) {
       vk_.destroyBuffer(device_, out.buffer, nullptr);
       out.buffer = VK_NULL_HANDLE;
       fail("vkAllocateMemory failed for buffer");
       return false;
     }
 
-    if (vk_.bindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
-      vk_.freeMemory(device_, out.memory, nullptr);
+    if (vk_.bindBufferMemory(device_, out.buffer, out.memory.memory, out.memory.offset) != VK_SUCCESS) {
+      freeSlice(out.memory);
       vk_.destroyBuffer(device_, out.buffer, nullptr);
-      out.memory = VK_NULL_HANDLE;
+      out.memory = {};
       out.buffer = VK_NULL_HANDLE;
       fail("vkBindBufferMemory failed");
       return false;
@@ -4305,10 +4518,11 @@ private:
     out.usage = usage;
     out.flags = flags;
     out.dynamic = dynamic;
+    out.mapped = out.memory.mapped;
 
     if (initialData && !uploadToBuffer(out, 0, size, initialData)) {
       vk_.destroyBuffer(device_, out.buffer, nullptr);
-      vk_.freeMemory(device_, out.memory, nullptr);
+      freeSlice(out.memory);
       return fail("buffer upload failed");
     }
     return true;
@@ -4373,16 +4587,7 @@ private:
         return fail("buffer synchronization failed");
       completedSerial_ = fs->serial;
     }
-    if (!buf.mapped) {
-      void *mapped = nullptr;
-      if (vk_.mapMemory(device_, buf.memory, 0, buf.size, 0, &mapped) != VK_SUCCESS) return false;
-      buf.mapped = static_cast<uint8_t *>(mapped);
-    }
     std::memcpy(buf.mapped + offset, src, static_cast<size_t>(size));
-    if (!buf.dynamic) {
-      vk_.unmapMemory(device_, buf.memory);
-      buf.mapped = nullptr;
-    }
     return true;
   }
 
@@ -4464,9 +4669,8 @@ private:
   }
 
   void freeBuffer(const BufferAllocation &buf) {
-    if (buf.mapped) vk_.unmapMemory(device_, buf.memory);
     vk_.destroyBuffer(device_, buf.buffer, nullptr);
-    vk_.freeMemory(device_, buf.memory, nullptr);
+    freeSlice(buf.memory);
   }
 
   void destroyBufferEntry(FlatHandleTable<BufferResource> &map, uint16_t idx) {
@@ -4688,6 +4892,13 @@ private:
     if (hasTransferSrc) {
       sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     }
+    VkFormatProperties sceneProps{};
+    vk_.getPhysicalDeviceFormatProperties(physicalDevice_, chosenFmt.format, &sceneProps);
+    constexpr auto blitFeatures = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    canScale_ = (scaps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+                          (sceneProps.optimalTilingFeatures & blitFeatures) == blitFeatures;
+    if (canScale_) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     uint32_t qfIndices[2] = {graphicsFamily_, presentFamily_};
     if (graphicsFamily_ != presentFamily_) {
       sci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -4956,7 +5167,7 @@ private:
       if (item.shaderModule != VK_NULL_HANDLE) vk_.destroyShaderModule(device_, item.shaderModule, nullptr);
       if (item.view != VK_NULL_HANDLE) vk_.destroyImageView(device_, item.view, nullptr);
       if (item.image != VK_NULL_HANDLE) vk_.destroyImage(device_, item.image, nullptr);
-      if (item.memory != VK_NULL_HANDLE) vk_.freeMemory(device_, item.memory, nullptr);
+      if (item.memory) freeSlice(item.memory);
       if (item.buffer.buffer != VK_NULL_HANDLE) freeBuffer(item.buffer);
     }
     retiredItems_.resize(write);
@@ -4977,13 +5188,6 @@ private:
     BufferResource ring{};
     if (!createHostVisibleBuffer(kStagingRingCapacity, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, true, nullptr, ring))
       return false;
-    void *mapped = nullptr;
-    if (vk_.mapMemory(device_, ring.memory, 0, kStagingRingCapacity, 0, &mapped) != VK_SUCCESS || !mapped) {
-      vk_.destroyBuffer(device_, ring.buffer, nullptr);
-      vk_.freeMemory(device_, ring.memory, nullptr);
-      return false;
-    }
-    ring.mapped = static_cast<uint8_t *>(mapped);
     stagingRing_ = ring;
     stagingWrite_ = 0;
     return true;
@@ -5029,13 +5233,6 @@ private:
     BufferResource overflow{};
     if (!createHostVisibleBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, true, nullptr, overflow))
       return false;
-    void *mapped = nullptr;
-    if (vk_.mapMemory(device_, overflow.memory, 0, bytes, 0, &mapped) != VK_SUCCESS || !mapped) {
-      vk_.destroyBuffer(device_, overflow.buffer, nullptr);
-      vk_.freeMemory(device_, overflow.memory, nullptr);
-      return false;
-    }
-    overflow.mapped = static_cast<uint8_t *>(mapped);
     outBuffer = overflow.buffer;
     outOffset = 0;
     outPtr = overflow.mapped;
@@ -5212,15 +5409,13 @@ private:
       return false;
     }
 
-    VkMemoryAllocateInfo mai{};
-    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    mai.allocationSize = mr.size;
-    mai.memoryTypeIndex = memType;
-    if (vk_.allocateMemory(device_, &mai, nullptr, &tex.memory) != VK_SUCCESS ||
-        vk_.bindImageMemory(device_, tex.image, tex.memory, 0) != VK_SUCCESS) {
-      if (tex.memory != VK_NULL_HANDLE) vk_.freeMemory(device_, tex.memory, nullptr);
+    // bgfx's render-target bits: drivers prefer those in their own allocation.
+    const bool renderTarget = samples != VK_SAMPLE_COUNT_1_BIT || tex.isDepth || (tex.flags & 0xf000);
+    if (!allocateSlice(mr, memType, false, !renderTarget, tex.memory) ||
+        vk_.bindImageMemory(device_, tex.image, tex.memory.memory, tex.memory.offset) != VK_SUCCESS) {
+      if (tex.memory) freeSlice(tex.memory);
       vk_.destroyImage(device_, tex.image, nullptr);
-      tex.memory = VK_NULL_HANDLE;
+      tex.memory = {};
       tex.image = VK_NULL_HANDLE;
       return false;
     }
@@ -5242,9 +5437,9 @@ private:
     ivci.subresourceRange.levelCount = tex.numMips;
     ivci.subresourceRange.layerCount = tex.numLayers;
     if (vk_.createImageView(device_, &ivci, nullptr, &tex.view) != VK_SUCCESS) {
-      vk_.freeMemory(device_, tex.memory, nullptr);
+      freeSlice(tex.memory);
       vk_.destroyImage(device_, tex.image, nullptr);
-      tex.memory = VK_NULL_HANDLE;
+      tex.memory = {};
       tex.image = VK_NULL_HANDLE;
       return false;
     }
@@ -6099,6 +6294,8 @@ private:
     return samplers_[flags] = sampler;
   }
 
+  const OffscreenFbResource *activeTarget_ = nullptr;  // offscreen target of the draw being recorded
+
   bool bindResources(FrameSync &fs, const WyvernViewPass &view, ViewMatCache &vmc,
                      const WyvernDrawCall &draw, ProgramResource &program,
                      ShaderResource *vsh, ShaderResource *fsh, CmdStateCache *cmdState) {
@@ -6305,6 +6502,12 @@ private:
             w.pImageInfo = &descriptorImages_[i];
           }
         } else {
+          // Sampling the texture being drawn to is undefined in Vulkan. Only textures the program really
+          // reads get here; stale bindings are harmless.
+          // shortcut: the draw is skipped, copy the attachment first if a tester log shows a visible one.
+          if (activeTarget_ && resource)
+            for (const auto &a : activeTarget_->attachments)
+              if (a.handle.idx == resource->handle) return reject("draw samples its own render target");
           auto it = resource ? textures_.find(resource->handle) : textures_.end();
           auto &tex = resource && resource->type == 3 && it != textures_.end() && it->second.view ? it->second
                                                                                                   : fallbackTex_;
@@ -6497,16 +6700,26 @@ private:
       if (std::find(dispatchStorage_.begin(), dispatchStorage_.end(), t) != dispatchStorage_.end()) continue;
       for (unsigned j = 0; j < draw.numBindings; ++j)
         if (draw.bindings[j].handle == b.handle && draw.bindings[j].type == 3) return false;
+      dispatchStorage_.push_back(t);
+    }
+    // Everything that can refuse the dispatch comes before the first layout change.
+    auto buf = vertexBuffers_.end();
+    unsigned available = 0;
+    if (draw.indirectBuffer != 0xffff) {
+      buf = vertexBuffers_.find(draw.indirectBuffer);
+      if (buf == vertexBuffers_.end()) return false;
+      available = buf->second.size / 32;
+      if (draw.startIndirect >= available) return false;
+    } else {
+      for (unsigned i = 0; i < 3; ++i)
+        if (draw.groups[i] > limits_.maxComputeWorkGroupCount[i]) return false;
+    }
+    for (auto *t : dispatchStorage_) {
       t->lastUse = nextSerial_;
       transition(fs.cmd, *t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-      dispatchStorage_.push_back(t);
     }
     syncDispatch(fs.cmd);
     if (draw.indirectBuffer != 0xffff) {
-      auto buf = vertexBuffers_.find(draw.indirectBuffer);
-      if (buf == vertexBuffers_.end()) return false;
-      unsigned available = buf->second.size / 32;
-      if (draw.startIndirect >= available) return false;
       markBufferUse(buf->second, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
       unsigned n = std::min<unsigned>(available - draw.startIndirect, draw.numIndirect);
       for (unsigned i = 0; i < n; ++i) {
@@ -6514,8 +6727,6 @@ private:
         vk_.cmdDispatchIndirect(fs.cmd, buf->second.buffer, VkDeviceSize(i + draw.startIndirect) * 32);
       }
     } else {
-      for (unsigned i = 0; i < 3; ++i)
-        if (draw.groups[i] > limits_.maxComputeWorkGroupCount[i]) return false;
       vk_.cmdDispatch(fs.cmd, draw.groups[0], draw.groups[1], draw.groups[2]);
     }
     syncDispatch(fs.cmd);
@@ -6605,14 +6816,9 @@ private:
             vk_.cmdCopyImageToBuffer(cmd, t.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging.buffer, faces, regions);
             transition(cmd, t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
           });
-          void *mapped = nullptr;
-          if (ok) ok = vk_.mapMemory(device_, staging.memory, 0, bytes, 0, &mapped) == VK_SUCCESS;
-          if (ok) {
-            std::memcpy(px.data(), mapped, bytes);
-            vk_.unmapMemory(device_, staging.memory);
-          }
+          if (ok) std::memcpy(px.data(), staging.mapped, bytes);
           vk_.destroyBuffer(device_, staging.buffer, nullptr);
-          vk_.freeMemory(device_, staging.memory, nullptr);
+          freeSlice(staging.memory);
         }
         if (!ok) {
           result = "no: readback failed";
@@ -6641,15 +6847,25 @@ private:
 
   bool recordDrawCall(FrameSync &fs, const WyvernViewPass &vp, ViewMatCache &vmc, const WyvernDrawCall &draw,
                       const VkRect2D &sc, const Target &target, CmdStateCache &cmdState) {
+    if (failedPrograms_.count(draw.program)) {
+      ++drawStats_.pipeline;
+      return false;
+    }
     auto pit = programs_.find(draw.program);
     if (pit == programs_.end() || !pit->second.valid) {
       // bgfx touch commands can carry a dummy program but no geometry.
       if (!draw.streamMask && !draw.numVertices) return false;
-      return fail("draw program unavailable");
+      return reject("draw program unavailable");
     }
     auto vsit = shaders_.find(pit->second.vsh.idx);
     auto fsit = shaders_.find(pit->second.fsh.idx);
-    if (vsit == shaders_.end() || fsit == shaders_.end()) return fail("missing draw shader");
+    if (vsit == shaders_.end() || fsit == shaders_.end()) {
+      if (failedShaders_.count(pit->second.vsh.idx) || failedShaders_.count(pit->second.fsh.idx)) {
+        ++drawStats_.pipeline;
+        return false;
+      }
+      return reject("missing draw shader");
+    }
     if (vsit->second.module == VK_NULL_HANDLE || fsit->second.module == VK_NULL_HANDLE) return false;
 
     if (pit->second.compute) return false;
@@ -6674,10 +6890,10 @@ private:
       if (!(draw.streamMask & (1u << i))) continue;
       const auto &stream = draw.streams[i];
       auto vb = vertexBuffers_.find(stream.vertexBuffer);
-      if (vb == vertexBuffers_.end()) return fail("missing draw vertex buffer");
+      if (vb == vertexBuffers_.end()) return reject("missing draw vertex buffer");
       auto layout =
           rdVertexLayouts_.find(stream.layoutHandle == 0xffff ? vb->second.layoutHandle : stream.layoutHandle);
-      if (layout == rdVertexLayouts_.end()) return fail("missing draw layout");
+      if (layout == rdVertexLayouts_.end()) return reject("missing draw layout");
       layouts[i] = &layout->second;
       unsigned stride = layouts[i]->stride;
       VkDeviceSize offset = VkDeviceSize(stream.startVertex) * stride;
@@ -6707,7 +6923,7 @@ private:
     }
 
     if (!bindResources(fs, vp, vmc, draw, pit->second, &vsit->second, &fsit->second, &cmdState))
-      return fail("draw descriptor allocation or binding failed");
+      return reject("draw descriptor allocation or binding failed");
 
     if (!cmdState.scissorSet ||
         cmdState.scissor.offset.x != sc.offset.x || cmdState.scissor.offset.y != sc.offset.y ||
@@ -6792,7 +7008,7 @@ private:
     const uint32_t instances = draw.numInstances;
     if (draw.indexBuffer != 0xffffu) {
       auto ibit = indexBuffers_.find(draw.indexBuffer);
-      if (ibit == indexBuffers_.end() || !ibit->second.buffer) return fail("missing draw index buffer");
+      if (ibit == indexBuffers_.end() || !ibit->second.buffer) return reject("missing draw index buffer");
       const VkIndexType idxType = (draw.indexSize == 4u) ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
       const uint32_t strideBytes = (draw.indexSize == 4u) ? 4u : 2u;
       const uint32_t maxIndices = static_cast<uint32_t>(ibit->second.size / strideBytes);
@@ -6865,6 +7081,40 @@ private:
     pipelines_.clear();
   }
 
+  void releaseScene(FrameSync &fs) {
+    if (fs.sceneFb) vk_.destroyFramebuffer(device_, fs.sceneFb, nullptr);
+    auto &tex = fs.sceneColor;
+    if (tex.view) vk_.destroyImageView(device_, tex.view, nullptr);
+    if (tex.image) vk_.destroyImage(device_, tex.image, nullptr);
+    if (tex.memory) freeSlice(tex.memory);
+    tex = {};
+    fs.sceneFb = VK_NULL_HANDLE;
+  }
+
+  bool prepareScene(FrameSync &fs, VkExtent2D extent) {
+    auto &tex = fs.sceneColor;
+    if (fs.sceneFb && tex.width == extent.width && tex.height == extent.height) return true;
+    // This slot's fence has signalled. Other slots can finish rendering at the old size.
+    releaseScene(fs);
+    tex.width = extent.width;
+    tex.height = extent.height;
+    tex.format = swapchainFormat_;
+    tex.features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (!createTextureImage(tex, nullptr, 0)) return false;
+    cancelPendingImageOps(tex.image);  // The scene clear pass owns the initial layout.
+    VkImageView views[]{tex.view, depthView_};
+    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb.renderPass = renderPass_;  // compatible with every swapchain pass variant
+    fb.attachmentCount = 2;
+    fb.pAttachments = views;
+    fb.width = extent.width;
+    fb.height = extent.height;
+    fb.layers = 1;
+    if (vk_.createFramebuffer(device_, &fb, nullptr, &fs.sceneFb) == VK_SUCCESS) return true;
+    releaseScene(fs);
+    return false;
+  }
+
   void destroySwapchainViewsAndPass() {
     if (device_ == VK_NULL_HANDLE) return;
     destroyPipelines();
@@ -6872,6 +7122,7 @@ private:
       if (fb != VK_NULL_HANDLE) vk_.destroyFramebuffer(device_, fb, nullptr);
     }
     framebuffers_.clear();
+    for (auto &fs : frames_) releaseScene(fs);
     for (const auto &kv : swapchainPassVariants_) {
       if (kv.second && kv.second != renderPass_ && kv.second != resumePass_)
         vk_.destroyRenderPass(device_, kv.second, nullptr);
@@ -6945,7 +7196,7 @@ private:
       }
       reapRetired(UINT64_MAX);
       if (zeroVertex_.buffer) vk_.destroyBuffer(device_, zeroVertex_.buffer, nullptr);
-      if (zeroVertex_.memory) vk_.freeMemory(device_, zeroVertex_.memory, nullptr);
+      if (zeroVertex_.memory) freeSlice(zeroVertex_.memory);
       zeroVertex_ = {};
 
       for (auto &kv : offscreenFbs_)
@@ -6955,13 +7206,13 @@ private:
           if (iv) vk_.destroyImageView(device_, iv, nullptr);
         if (kv.second.view != VK_NULL_HANDLE) vk_.destroyImageView(device_, kv.second.view, nullptr);
         if (kv.second.image != VK_NULL_HANDLE) vk_.destroyImage(device_, kv.second.image, nullptr);
-        if (kv.second.memory != VK_NULL_HANDLE) vk_.freeMemory(device_, kv.second.memory, nullptr);
+        if (kv.second.memory) freeSlice(kv.second.memory);
       }
       textures_.clear();
 
       if (fallbackTex_.view != VK_NULL_HANDLE) vk_.destroyImageView(device_, fallbackTex_.view, nullptr);
       if (fallbackTex_.image != VK_NULL_HANDLE) vk_.destroyImage(device_, fallbackTex_.image, nullptr);
-      if (fallbackTex_.memory != VK_NULL_HANDLE) vk_.freeMemory(device_, fallbackTex_.memory, nullptr);
+      if (fallbackTex_.memory) freeSlice(fallbackTex_.memory);
       fallbackTex_ = TextureResource{};
 
       for (auto &kv : shaders_) {
@@ -6981,9 +7232,8 @@ private:
       destroySwapchainResources();
 
       for (auto &fs : frames_) {
-        if (fs.uboMapped && fs.uboMemory != VK_NULL_HANDLE) vk_.unmapMemory(device_, fs.uboMemory);
         if (fs.uboBuffer != VK_NULL_HANDLE) vk_.destroyBuffer(device_, fs.uboBuffer, nullptr);
-        if (fs.uboMemory != VK_NULL_HANDLE) vk_.freeMemory(device_, fs.uboMemory, nullptr);
+        if (fs.uboMemory) freeSlice(fs.uboMemory);
         if (fs.descPool != VK_NULL_HANDLE) vk_.destroyDescriptorPool(device_, fs.descPool, nullptr);
         if (fs.timer) vk_.destroyQueryPool(device_, fs.timer, nullptr);
         if (fs.inFlight != VK_NULL_HANDLE) vk_.destroyFence(device_, fs.inFlight, nullptr);
@@ -7008,6 +7258,9 @@ private:
         commandPool_ = VK_NULL_HANDLE;
       }
 
+      for (const auto &b : memoryBlocks_) vk_.freeMemory(device_, b->memory, nullptr);
+      memoryBlocks_.clear();
+      memoryAllocations_ = 0;
       vk_.destroyDevice(device_, nullptr);
       device_ = VK_NULL_HANDLE;
     }
@@ -7081,6 +7334,7 @@ private:
   VkImage depthImage_ = VK_NULL_HANDLE;
   VkDeviceMemory depthMemory_ = VK_NULL_HANDLE;
   VkImageView depthView_ = VK_NULL_HANDLE;
+  bool canScale_ = false;
   VkRenderPass resumePass_ = VK_NULL_HANDLE;
   VkRenderPass renderPass_ = VK_NULL_HANDLE;
   std::unordered_map<uint32_t, VkRenderPass> swapchainPassVariants_;
@@ -7168,6 +7422,9 @@ private:
   uint32_t samplerFastCount_ = 0;
   VkSampler defaultSampler_ = VK_NULL_HANDLE;
   TextureResource fallbackTex_{};
+  static constexpr VkDeviceSize kHostBlockBytes = 8u << 20, kImageBlockBytes = 16u << 20;
+  std::vector<std::unique_ptr<MemoryBlock>> memoryBlocks_;
+  uint32_t memoryAllocations_ = 0;
 
   ShaderDiskCache shaderCache_{};
   FlatHandleTable<ShaderResource> shaders_;
@@ -7185,6 +7442,10 @@ private:
   std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines_;
   std::string pipelineWhy_;
   std::unordered_set<uint16_t> pipelineLogged_;
+  std::unordered_set<uint16_t> failedShaders_;
+  std::unordered_set<uint16_t> failedPrograms_;
+  std::unordered_set<uint64_t> shaderErrorLogged_;
+  std::unordered_set<uint64_t> programErrorLogged_;
   std::unordered_map<int, bool> vertexFormatOk_;
   std::unordered_map<int, VkFormatFeatureFlags> optimalFeatureCache_;
   BufferResource zeroVertex_;  // binding 5, stride 0: GL-style constant 0 for attributes the layout lacks
@@ -7291,10 +7552,10 @@ bool wyvern_vk_submit_views(bgfx::RendererContextI *ctx,
                             uint32_t numViews,
                             bool clearOnly,
                             const float fallbackClearRgba[4],
-                            uint32_t *outDrawsExecuted) {
+                            uint32_t *outDrawsExecuted, uint32_t sceneWidth, uint32_t sceneHeight) {
   auto *vkCtx = wyvern::vk::asWyvern(ctx);
   if (!vkCtx) return false;
-  return vkCtx->submitViews(views, numViews, clearOnly, fallbackClearRgba, outDrawsExecuted);
+  return vkCtx->submitViews(views, numViews, clearOnly, fallbackClearRgba, outDrawsExecuted, sceneWidth, sceneHeight);
 }
 
 bool wyvern_vk_present(bgfx::RendererContextI *ctx, bool *presented) {

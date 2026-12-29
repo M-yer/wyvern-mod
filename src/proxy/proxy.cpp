@@ -1,5 +1,6 @@
 #include "proxy/proxy.hpp"
 
+#include "adapter/gl_recovery.hpp"
 #include "adapter/vk_adapter.hpp"
 #include "loader/log.hpp"
 #include "loader/status.hpp"
@@ -47,8 +48,6 @@ struct RuntimeState {
   pl::memory::FuncPtr factoryChain{}, destroyChain{};
   pl::memory::HookHandle factoryHook;
   pl::memory::HookHandle destroyHook;
-  std::atomic<FactoryFn> origFactory{nullptr};
-  std::atomic<DestroyFn> origDestroy{nullptr};
 
   ProxyVtableLayout proxyVtable{};
   std::atomic<void *const *> realVtable{nullptr};
@@ -117,7 +116,8 @@ void measuredFlip(rd::RendererContextI *self) {
 }
 
 void *factoryDetour(const void *init) {
-  FactoryFn orig = gState.origFactory.load(std::memory_order_acquire);
+  // The preloader rewrites the slot whenever any mod hooks or unhooks this function; never cache it.
+  auto orig = reinterpret_cast<FactoryFn>(__atomic_load_n(&gState.factoryChain, __ATOMIC_ACQUIRE));
   if (!orig) {
     logError("factoryDetour invoked without original factory pointer");
     return nullptr;
@@ -126,6 +126,12 @@ void *factoryDetour(const void *init) {
   status::setMode(RendererMode::Gl);
   RendererMode mode = gState.config.renderer;
   logInfo("GL factory called (init=%p, mode=%s)", init, rendererModeName(mode));
+
+  if ((mode == RendererMode::Vulkan || mode == RendererMode::VulkanClear) &&
+      adapter::VulkanGuard(gState.dataDir).blocked()) {
+    logError("Vulkan is off after a failure; using OpenGL (\"Try Vulkan again\" in the mod menu, then restart)");
+    mode = RendererMode::Gl;
+  }
 
   if (mode == RendererMode::Vulkan || mode == RendererMode::VulkanClear) {
     void *vkRenderer = wyvern::adapter::createVulkanAdapter(
@@ -136,7 +142,7 @@ void *factoryDetour(const void *init) {
       logInfo("Vulkan adapter active (%s) renderer=%p", rendererModeName(mode), vkRenderer);
       return vkRenderer;
     }
-    if (gState.config.vulkanStrict && mode == RendererMode::Vulkan) {
+    if (gState.config.strictVulkan && mode == RendererMode::Vulkan) {
       logError("Strict Vulkan initialization failed, returning renderer creation failure");
       logFlush();
       return nullptr;
@@ -144,6 +150,11 @@ void *factoryDetour(const void *init) {
     logWarn("Vulkan adapter init failed; falling back cleanly to stock GL");
     mode = RendererMode::Gl;
   }
+
+  // Stock GL under a Vulkan config has no frame counter: let safe mode clear its marker on uptime instead,
+  // or every fallback launch would look like a crash.
+  if (mode == RendererMode::Gl && gState.config.renderer != RendererMode::Gl)
+    status::frameSource.store(false, std::memory_order_relaxed);
 
   void *renderer = orig(init);
   if (!renderer) {
@@ -213,7 +224,7 @@ void destroyDetour() {
     restoreProxiedRendererLocked("destroy");
   }
 
-  DestroyFn orig = gState.origDestroy.load(std::memory_order_acquire);
+  auto orig = reinterpret_cast<DestroyFn>(__atomic_load_n(&gState.destroyChain, __ATOMIC_ACQUIRE));
   if (orig) {
     orig();
   }
@@ -246,7 +257,6 @@ bool installProxyHooks(const Targets &targets,
     gState.factoryHook.reset();
     return false;
   }
-  gState.origFactory.store(reinterpret_cast<FactoryFn>(factoryOrig), std::memory_order_release);
 
   gState.destroyHook = pl::memory::HookHandle(
       targets.destroy, reinterpret_cast<pl::memory::FuncPtr>(&destroyDetour),
@@ -255,10 +265,9 @@ bool installProxyHooks(const Targets &targets,
     logError("failed to hook GL destroy at %p; rolling back factory hook", targets.destroy);
     gState.destroyHook.reset();
     gState.factoryHook.reset();
-    gState.origFactory.store(nullptr, std::memory_order_release);
+    factoryOrig = nullptr;
     return false;
   }
-  gState.origDestroy.store(reinterpret_cast<DestroyFn>(destroyOrig), std::memory_order_release);
 
   if (config.renderer == RendererMode::GlTurbo) turbo::install(targets, config);
   // Plain gl + measure installs hooks but its flip is not counted (Boost's eglSwap counts it).
@@ -275,8 +284,7 @@ void uninstallProxyHooks() {
   turbo::uninstall();
   gState.destroyHook.reset();
   gState.factoryHook.reset();
-  gState.origDestroy.store(nullptr, std::memory_order_release);
-  gState.origFactory.store(nullptr, std::memory_order_release);
+  gState.destroyChain = gState.factoryChain = nullptr;
 }
 
 }  // namespace wyvern

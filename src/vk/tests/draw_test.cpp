@@ -1,3 +1,4 @@
+#include "../memory_pool.h"
 #include "wyvern_vk.h"
 #include "host_window.h"
 #include "texture_format.h"
@@ -130,6 +131,12 @@ static void textures() {
     ctx->readTexture({7}, out, m);
     CHECK(out[0] == 10 && out[1] == 20 && out[2] == 30 && out[3] == 255);
   }
+  // A resized texture forgets which mips the old image had, so they are filled again.
+  ctx->updateTexture({7}, 0, 1, {0, 0, 2, 2}, 0, 1, 8, &solidMem);
+  ctx->resizeTexture({7}, 4, 4, 3, 1);
+  ctx->updateTexture({7}, 0, 0, {0, 0, 4, 4}, 0, 1, 16, &solidMem);
+  ctx->readTexture({7}, out, 1);
+  CHECK(out[0] == 10 && out[3] == 255);
   // Cubemap: each face lands on its own layer (+X,-X,+Y,-Y,+Z,-Z).
   texture(8, 67, 4, 1, 1, true);
   for (unsigned side = 0; side < 6; ++side) {
@@ -1235,7 +1242,306 @@ void main() {
   std::puts("[PASS] dynamic UBO offsets, persistent descriptor cache across frames, alias uniforms, epoch reset");
 }
 
+// GL tolerates all of these. None may stop the good draws of the same frame or end the renderer.
+static void badInputsAreSkipped() {
+  texture(120);
+  texture(121, 67, 4, 1, 1, false, nullptr, 0x3000);
+  bgfx::Attachment att{};
+  att.handle = {120};
+  ctx->createFrameBuffer({120}, 1, &att);
+  shader(120, ShaderStage::Vertex, R"(#version 310 es
+void main() {
+  vec2 pos[3] = vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+  gl_Position = vec4(pos[gl_VertexID],0.,1.);
+}
+)");
+  shader(121, ShaderStage::Fragment, R"(#version 310 es
+void main() { gl_FragColor = vec4(0., 1., 0., 1.); }
+)");
+  shader(122, ShaderStage::Fragment, R"(#version 310 es
+uniform sampler2D s_tex;
+void main() { gl_FragColor = texture(s_tex, vec2(0.5)) + vec4(1., 0., 0., 1.); }
+)");
+  ctx->createProgram({120}, {120}, {121});
+  ctx->createProgram({121}, {120}, {122});
+  ctx->createProgram({122}, {120}, {999});  // shader never compiled
+
+  WyvernDrawBinding self{};
+  self.type = 3;
+  self.handle = 120;
+  WyvernDrawCall draws[4]{};
+  for (auto &d : draws) {
+    d.numVertices = 3;
+    d.stateFlags = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A;
+    d.bindings = &self;
+    d.numBindings = 1;
+  }
+  draws[0].program = 120;  // own target bound but never sampled: must draw
+  draws[1].program = 121;  // really samples its own target: skipped
+  draws[2].program = 122;  // broken program: skipped
+  draws[3].program = 121;  // vertex buffer that does not exist: skipped
+  draws[3].streamMask = 1;
+  draws[3].streams[0].vertexBuffer = 999;
+  WyvernDrawCall noProgram{};
+  noProgram.compute = true;
+  noProgram.program = 999;
+  WyvernBlit blit{999, 121, 0, 0, 0, 0, 0, 0, 4, 4, 1, 0, 0};
+
+  WyvernViewPass views[4]{};
+  views[0].fbh = 999;  // framebuffer that does not exist
+  views[0].clearFlags = 1;
+  views[1].fbh = 120;
+  views[1].blits = &blit;
+  views[1].numBlits = 1;
+  views[1].draws = draws;
+  views[1].numDraws = 4;
+  views[2].draws = &noProgram;
+  views[2].numDraws = 1;
+  views[2].fbh = 120;
+  views[3].fbh = 120;
+  views[3].numDraws = 1;  // no draw data
+  for (int frame = 0; frame < 4; ++frame) {
+    uint32_t executed = 0;
+    CHECK(wyvern_vk_submit_views(ctx, views, 4, false, nullptr, &executed) && executed == 1);
+    CHECK(!ctx->isDeviceRemoved());
+  }
+  uint8_t px[64]{};
+  ctx->readTexture({120}, px, 0);
+  CHECK(px[0] == 0 && px[1] == 255);
+
+  // A target that is invalid once must work as soon as its textures are.
+  bgfx::Attachment mrt[2]{};
+  mrt[0].handle = {120};
+  mrt[1].handle = {123};
+  ctx->createFrameBuffer({121}, 2, mrt);
+  texture(123);
+  WyvernViewPass late{};
+  late.fbh = 121;
+  late.clearFlags = 1;
+  late.clearColor[0] = 1;
+  submit(&late);
+  ctx->readTexture({123}, px, 0);
+  CHECK(px[0] == 255 && !ctx->isDeviceRemoved());
+
+  // Unsupported or malformed resources: skipped, and drawing goes on.
+  uint8_t junk[28] = {'n', 'o'};
+  bgfx::Memory bad{junk, sizeof(junk)};
+  ctx->createTexture({124}, &bad, 0, 0);
+  ctx->createShader({124}, &bad);
+  bgfx::Memory small{junk, 4};
+  ctx->updateTexture({123}, 0, 0, bgfx::Rect{0, 0, 4, 4}, 0, 1, 16, &small);
+  CHECK(!ctx->isDeviceRemoved());
+  submit(&late);
+
+  for (uint16_t id : {120, 121}) ctx->destroyFrameBuffer({id});
+  for (uint16_t id : {120, 121, 122}) ctx->destroyProgram({id});
+  for (uint16_t id : {120, 121, 122}) ctx->destroyShader({id});
+  for (uint16_t id : {120, 121, 123}) ctx->destroyTexture({id});
+  std::puts("[PASS] bad draws, blits, dispatches, targets and resources are skipped, the renderer stays alive");
+}
+
+static void nonFatalShaderFailureAndCustomVaryings() {
+  // 1. Broken GLSL syntax, corrupt blob, varying mismatch, and failed compute shader must NOT set deviceRemoved_.
+  const auto badVsBlob = buildBgfxShaderBlob(ShaderStage::Vertex, 5, 0xbad1u, {},
+                                             "#version 310 es\nvoid main() { THIS_IS_INVALID( }\n");
+  bgfx::Memory badVsMem{const_cast<uint8_t *>(badVsBlob.data()), unsigned(badVsBlob.size())};
+  ctx->createShader({200}, &badVsMem);
+  CHECK(!wyvern_vk_has_shader(ctx, {200}));
+  CHECK(!ctx->isDeviceRemoved());
+  CHECK(std::strstr(wyvern_vk_last_error(), "glslang parse failed") != nullptr);
+
+  // Repeating the same bad shader logs once and stays non-fatal.
+  ctx->createShader({201}, &badVsMem);
+  CHECK(!wyvern_vk_has_shader(ctx, {201}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // Corrupt binary blob.
+  uint8_t junk[12] = {'B', 'A', 'D', '!', 1, 2, 3, 4, 5, 6, 7, 8};
+  bgfx::Memory junkMem{junk, sizeof(junk)};
+  ctx->createShader({202}, &junkMem);
+  CHECK(!wyvern_vk_has_shader(ctx, {202}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // Valid FS + failed VS -> program fails non-fatally.
+  shader(203, ShaderStage::Fragment, "#version 310 es\nprecision highp float; out vec4 c; void main(){ c = vec4(1.0,0.0,0.0,1.0); }\n");
+  ctx->createProgram({200}, {200}, {203});
+  CHECK(!wyvern_vk_has_program(ctx, {200}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // Varying mismatch between valid VS and FS -> linkVaryings fails non-fatally.
+  shader(204, ShaderStage::Vertex, "#version 310 es\nprecision highp float; in vec3 a_position; out vec2 v_a; void main(){ v_a = a_position.xy; gl_Position = vec4(a_position, 1.0); }\n");
+  shader(205, ShaderStage::Fragment, "#version 310 es\nprecision highp float; in vec4 v_missing; out vec4 c; void main(){ c = v_missing; }\n");
+  ctx->createProgram({201}, {204}, {205});
+  CHECK(!wyvern_vk_has_program(ctx, {201}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // Broken compute shader + program -> non-fatal.
+  const auto badCsBlob = buildBgfxShaderBlob(ShaderStage::Compute, 3, 0xbad2u, {},
+                                             "#version 310 es\nvoid main(){ syntax error; }\n");
+  bgfx::Memory badCsMem{const_cast<uint8_t *>(badCsBlob.data()), unsigned(badCsBlob.size())};
+  ctx->createShader({206}, &badCsMem);
+  ctx->createProgram({202}, {206}, BGFX_INVALID_HANDLE);
+  CHECK(!wyvern_vk_has_program(ctx, {202}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // 2. Custom shader using #ifdef uniforms, struct/matrix/array varyings, and identifiers containing "main".
+  shader(210, ShaderStage::Vertex, R"(#version 310 es
+precision highp float;
+#define GAIN 1.0
+#ifdef ENABLE_BLUE
+uniform vec4 u_mainColor;
+#else
+uniform vec4 u_mainColor;
+#endif
+struct Pack { vec2 rg; mat2 scale; };
+in vec3 a_position;
+out vec4 v_unused[2];
+out Pack v_pack;
+out vec2 v_ba[2];
+struct Domain { vec4 main; };
+vec4 helper_main(vec4 v) { Domain d; d.main = v; return d.main; }
+void main(void) {
+  v_unused[0] = vec4(0.0);
+  v_unused[1] = vec4(0.0);
+  v_pack.rg = vec2(0.0, GAIN);
+  v_pack.scale = mat2(1.0);
+  v_ba[0] = vec2(0.0, 1.0);
+  v_ba[1] = vec2(0.0, 0.0);
+  gl_Position = helper_main(vec4(a_position.xy, 0.0, 1.0));
+}
+)");
+  shader(211, ShaderStage::Fragment, R"(#version 310 es
+precision highp float;
+struct Pack { vec2 rg; mat2 scale; };
+in vec2 v_ba[2];
+in Pack v_pack;
+out vec4 o_col;
+void main() {
+  vec2 rg = v_pack.scale * v_pack.rg;
+  o_col = vec4(rg.x, rg.y, v_ba[0].x, v_ba[0].y);
+}
+)");
+  ctx->createProgram({210}, {210}, {211});
+  CHECK(wyvern_vk_has_program(ctx, {210}));
+  CHECK(!ctx->isDeviceRemoved());
+
+  // Submit one frame mixing failed compute, failed graphics draws, and the valid custom-varying draw.
+  texture(210, 67, 4, 1, 1, false, nullptr, 0x3000);
+  bgfx::Attachment att{};
+  att.handle = {210};
+  ctx->createFrameBuffer({210}, 1, &att);
+
+  float verts[9] = {-1, -1, 0, 3, -1, 0, -1, 3, 0};
+  bgfx::Memory vmem{reinterpret_cast<uint8_t *>(verts), sizeof(verts)};
+  ctx->createVertexBuffer({210}, &vmem, {210}, 0);
+  WyvernRdVertexLayout layout{};
+  layout.hash = 0x210u;
+  layout.stride = 12;
+  std::fill_n(layout.attributes, 19, uint16_t(0xffff));
+  layout.attributes[0] = (6 << 3) | 2;  // 3x float a_position
+  wyvern_vk_register_rd_vertex_layout(ctx, 210, layout);
+
+  WyvernDrawCall draws[4]{};
+  draws[0].compute = true;
+  draws[0].program = 202;  // failed compute
+  draws[0].groups[0] = draws[0].groups[1] = draws[0].groups[2] = 1;
+
+  for (int i : {1, 2, 3}) {
+    draws[i].stateFlags = BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A;
+    draws[i].numVertices = 3;
+    draws[i].numInstances = 1;
+    draws[i].streamMask = 1;
+    draws[i].streams[0] = {0, 210, 210};
+  }
+  draws[1].program = 200;  // failed shader program
+  draws[2].program = 201;  // varying-mismatch program
+  draws[3].program = 210;  // valid custom-varying program
+
+  WyvernViewPass vp{};
+  vp.fbh = 210;
+  vp.clearFlags = 1;
+  vp.clearColor[0] = 1.0f;  // red clear
+  vp.clearColor[3] = 1.0f;
+  vp.draws = draws;
+  vp.numDraws = 4;
+
+  wyvern_vk_take_draw_stats(ctx);
+  uint32_t executed = 0;
+  CHECK(wyvern_vk_submit_views(ctx, &vp, 1, false, nullptr, &executed));
+  CHECK(!ctx->isDeviceRemoved());
+  CHECK(executed == 1);
+  const auto st = wyvern_vk_take_draw_stats(ctx);
+  CHECK(st.pipeline == 3 && st.rejected == 3);
+
+  uint8_t px[64]{};
+  ctx->readTexture({210}, px, 0);
+  for (unsigned p = 0; p < 64; p += 4) {
+    CHECK(px[p] == 0 && px[p + 1] == 255 && px[p + 2] == 0 && px[p + 3] == 255);
+  }
+
+  ctx->destroyVertexBuffer({210});
+  ctx->destroyFrameBuffer({210});
+  ctx->destroyTexture({210});
+  for (uint16_t p : {uint16_t(200), uint16_t(201), uint16_t(202), uint16_t(210)}) ctx->destroyProgram({p});
+  for (uint16_t s : {uint16_t(200), uint16_t(201), uint16_t(202), uint16_t(203), uint16_t(204),
+                     uint16_t(205), uint16_t(206), uint16_t(210), uint16_t(211)}) ctx->destroyShader({s});
+  std::puts("[PASS] non-fatal shader/program failures keep rendering; custom #ifdef + array/matrix/struct varyings render green");
+}
+
+static void rangeAllocator() {
+  wyvern::vk::RangeAllocator r(1024);
+  VkDeviceSize a = 0, b = 0, c = 0, d = 0;
+  CHECK(r.allocate(100, 1, a) && a == 0);
+  CHECK(r.allocate(100, 256, b) && b == 256);  // skips ahead to the alignment
+  CHECK(r.allocate(156, 1, c) && c == 100);    // and the gap stays usable
+  CHECK(!r.allocate(669, 1, d) && r.allocate(668, 1, d) && d == 356);
+  r.release(b, 100);
+  r.release(a, 100);
+  r.release(d, 668);
+  CHECK(!r.empty());
+  r.release(c, 156);  // joins both neighbours
+  CHECK(r.empty() && r.allocate(1024, 1, a) && a == 0);
+  std::puts("[PASS] range allocator aligns, reuses gaps and joins freed neighbours");
+}
+
+// Drivers may allow only 4096 live VkDeviceMemory objects; a world with a big add-on needs more resources.
+static void manyResourcesShareMemory() {
+  constexpr uint16_t first = 1000, count = 3000;
+  auto make = [](uint16_t id, uint8_t salt) {
+    uint8_t px[4 * 4 * 4];
+    for (unsigned i = 0; i < sizeof(px); i += 4) {
+      px[i] = uint8_t(id); px[i + 1] = uint8_t(id >> 8); px[i + 2] = salt; px[i + 3] = 255;
+    }
+    bgfx::Memory mem{px, sizeof(px)};
+    texture(id, 67, 4, 1, 1, false, &mem, 0);
+  };
+  auto check = [](uint16_t id, uint8_t salt) {
+    uint8_t px[4 * 4 * 4]{};
+    ctx->readTexture({id}, px, 0);
+    for (unsigned i = 0; i < sizeof(px); i += 4)
+      CHECK(px[i] == uint8_t(id) && px[i + 1] == uint8_t(id >> 8) && px[i + 2] == salt);
+  };
+  const float vertices[64]{};
+  bgfx::Memory vb{reinterpret_cast<uint8_t *>(const_cast<float *>(vertices)), sizeof(vertices)};
+  for (uint16_t i = 0; i < count; ++i) {
+    make(first + i, 1);
+    ctx->createVertexBuffer({uint16_t(first + i)}, &vb, BGFX_INVALID_HANDLE, 0);
+  }
+  CHECK(!ctx->isDeviceRemoved());
+  CHECK(wyvern_vk_take_draw_stats(ctx).memAllocs < 100);
+  // Free every other one and refill the holes: neighbours must keep their pixels.
+  for (uint16_t i = 0; i < count; i += 2) ctx->destroyTexture({uint16_t(first + i)});
+  for (uint16_t i = 0; i < count; i += 2) make(first + i, 2);
+  for (uint16_t i = 0; i < count; i += 37) check(first + i, i % 2 ? 1 : 2);
+  for (uint16_t i = 0; i < count; ++i) {
+    ctx->destroyTexture({uint16_t(first + i)});
+    ctx->destroyVertexBuffer({uint16_t(first + i)});
+  }
+  std::puts("[PASS] 6000 live buffers and textures share a few memory blocks and keep their contents");
+}
+
 int main() {
+  rangeAllocator();
   static unsigned timed = 0;
   WyvernCaps caps{};
   caps.gpuTime = [](int64_t ns, bool) { if (ns > 0) ++timed; };
@@ -1262,12 +1568,9 @@ int main() {
   inFlightPartialBufferUpdates();
   dynamicUboPersistentDescAndUniformCache();
   renderPassLoadStoreAndDeps();
-  WyvernViewPass invalid{};
-  invalid.fbh = 999;
-  invalid.clearFlags = 1;
+  badInputsAreSkipped();
+  nonFatalShaderFailureAndCustomVaryings();
+  manyResourcesShareMemory();
   CHECK(timed > 0);
-  CHECK(!wyvern_vk_submit_views(ctx, &invalid, 1, false, nullptr));
-  CHECK(ctx->isDeviceRemoved() && !wyvern_vk_submit_views(ctx, nullptr, 0, true, nullptr));
-  std::puts("[PASS] invalid framebuffer fails closed without reusing the frame fence");
   wyvern_vk_destroy(ctx);
 }

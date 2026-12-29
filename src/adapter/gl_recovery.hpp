@@ -1,37 +1,78 @@
 #pragma once
 
-#include <filesystem>
+#include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
 namespace wyvern::adapter {
 
-// After renderer creation, RenderDragon owns the live resource handles. Its device
-// removal path creates Noop. Request stock GL at the next safe GLES factory call.
-class GlRecovery {
+// Vulkan gets one automatic retry. After a failure the process stays on OpenGL, the next launch tries once
+// more, and a second failure keeps OpenGL until the player asks again or installs another build.
+class VulkanGuard {
 public:
-  explicit GlRecovery(const std::filesystem::path &cache) {
-    if (!cache.empty()) marker_ = cache / "drawpath-gl-once";
+  static constexpr int kMaxFailures = 2;
+  static constexpr uint64_t kHealthyFrames = 600;  // presented frames that forgive an earlier failure
+  inline static std::string build;                 // a different build gets fresh attempts
+
+  explicit VulkanGuard(const std::filesystem::path &dataDir) {
+    if (!dataDir.empty()) path_ = dataDir / "vulkan.state";
   }
 
-  void request() const {
-    pending_ = true;
-    if (!marker_.empty()) std::ofstream(marker_, std::ios::app) << "1\n";
+  int failures() const {
+    std::ifstream in(path_);
+    std::string stamp;
+    int count = 0;
+    return std::getline(in, stamp) && stamp == build && in >> count ? count : 0;
   }
+  bool blocked() const { return sessionFailed_ || failures() >= kMaxFailures; }
 
-  bool consume() const {
+  // Seen while running: never go back to Vulkan in this process.
+  void fail() const {
+    if (sessionFailed_) return;
+    sessionFailed_ = true;
+    noteFailedLaunch();
+  }
+  // The previous launch died before it was healthy. Written before anything can restart the game.
+  void noteFailedLaunch() const {
+    if (path_.empty()) return;
+    const int count = failures() + 1;
+    auto tmp = path_;
+    tmp += ".tmp";
     std::error_code ec;
-    bool stored = !marker_.empty() && std::filesystem::is_regular_file(marker_, ec);
-    if (stored) std::filesystem::remove(marker_, ec);
-    bool result = stored || pending_;
-    pending_ = false;
-    return result;
+    std::filesystem::create_directories(path_.parent_path(), ec);
+    std::ofstream(tmp, std::ios::trunc) << build << '\n' << count << '\n';
+    std::filesystem::rename(tmp, path_, ec);
+  }
+  void healthy() const {
+    if (!sessionFailed_ && failures() < kMaxFailures) reset();
+  }
+  void reset() const {
+    std::error_code ec;
+    if (!path_.empty()) std::filesystem::remove(path_, ec);
+  }
+  static void newProcess() { sessionFailed_ = false; }  // host tests
+
+private:
+  std::filesystem::path path_;
+  inline static bool sessionFailed_ = false;
+};
+
+// A renderer that never shows one frame is a black screen, not a routine surface loss. Counts submits
+// that had a window, so time spent in the background does not trip it.
+class FirstFrameDeadline {
+public:
+  static constexpr int kMinSubmits = 300;
+  static constexpr int64_t kTimeoutNs = 10'000'000'000LL;
+  bool expired(int64_t nowNs) {
+    if (!submits_) start_ = nowNs;
+    return ++submits_ >= kMinSubmits && nowNs - start_ >= kTimeoutNs;
   }
 
 private:
-  std::filesystem::path marker_;
-  inline static bool pending_ = false;
+  int submits_ = 0;
+  int64_t start_ = 0;
 };
 
 // Decides whether a render failure may ask for the sticky "use GL next launch" marker. Surface and

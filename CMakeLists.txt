@@ -40,6 +40,7 @@ add_library(Wyvern SHARED
   src/loader/fps_overlay.cpp
   src/loader/metrics.cpp
   src/loader/config.cpp
+  src/loader/material_loader.cpp
   src/loader/resolve.cpp
   src/loader/log.cpp
   src/proxy/proxy.cpp

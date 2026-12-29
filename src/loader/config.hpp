@@ -29,10 +29,12 @@ struct Config {
   bool boostEnabled = true;
   bool showFps = false;
   // Report Vulkan failures to the game without requesting GL recovery.
-  bool vulkanStrict = true;
+  bool strictVulkan = false;
   bool measure = false;
   // Present without waiting for the display refresh (MAILBOX or IMMEDIATE).
   bool uncapFps = false;
+  // Load custom .material.bin overrides from <dataDir>/shaders/renderer/materials/.
+  bool customShaders = false;
   // Game-side CPU optimizations (clean-room hooks; safe lossless opts default ON, visual opts OFF).
   bool optTerrainMasks = true;
   bool optMaterialCache = true;
@@ -57,9 +59,10 @@ struct Toggle {
 inline constexpr Toggle toggles[] = {
     {"boost", "Boost", &Config::boostEnabled},
     {"showFps", "Show FPS", &Config::showFps},
-    {"vulkanStrict", "Strict Vulkan (no GL fallback)", &Config::vulkanStrict},
+    {"strictVulkan", "Strict Vulkan (no GL fallback)", &Config::strictVulkan},
     {"measure", "Measure frame times", &Config::measure},
     {"uncapFps", "Uncap FPS", &Config::uncapFps},
+    {"customShaders", "Custom shaders", &Config::customShaders},
     {"optTerrainMasks", "Fast terrain layer masks", &Config::optTerrainMasks},
     {"optMaterialCache", "Terrain material lookup cache", &Config::optMaterialCache},
     {"optChunkSort", "Fast visible chunk sorting", &Config::optChunkSort},

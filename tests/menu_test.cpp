@@ -96,13 +96,13 @@ int main() {
   for (auto key : {"turboHeat","turboUpscale","turboInvalidate","turboFoveation"}) change(key, "true");
   change("measure", "true");
   change("uncapFps", "true");
-  change("vulkanStrict", "false");
+  change("strictVulkan", "false");
   assert(!fps_overlay::isEnabled());
   change("showFps", "true");
   assert(fps_overlay::isEnabled());
   auto settings = loadConfigFile(config);
   assert(settings.renderer == RendererMode::Vulkan && settings.turboCap == "off");
-  assert(settings.showFps && settings.measure && settings.uncapFps && !settings.vulkanStrict);
+  assert(settings.showFps && settings.measure && settings.uncapFps && !settings.strictVulkan);
   assert(!settings.turboHeat && !settings.turboUpscale && !settings.turboInvalidate && !settings.turboFoveation);
   change("showFps", "false");
   assert(!fps_overlay::isEnabled());

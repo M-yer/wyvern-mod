@@ -19,13 +19,4 @@ struct ScaledDimensions {
 // and preserves a >= 64px short-side floor while never exceeding native dimensions.
 ScaledDimensions computeScaledDimensions(int32_t nativeW, int32_t nativeH, int scalePercent);
 
-// Adjusts a ViewDesc float[4] viewport {x, y, w, h} from FrameBuilder::endFrame when the view
-// still carries native dimensions after ResizeLambdaRun scaled the render target.
-// Returns true if the viewport was modified; leaves already-scaled or small offscreen viewports untouched.
-bool adjustViewportRect(float vp[4],
-                        int32_t nativeW,
-                        int32_t nativeH,
-                        int32_t scaledW,
-                        int32_t scaledH);
-
 }  // namespace wyvern::boost

@@ -1,4 +1,5 @@
 #include "safemode.hpp"
+#include "adapter/gl_recovery.hpp"
 #include "loader/log.hpp"
 
 #include <atomic>
@@ -21,6 +22,7 @@ Config makeTurboConfig() {
   c.boostEnabled = true;
   c.measure = true;
   c.uncapFps = true;
+  c.customShaders = true;
   c.turboCap = "60";
   c.turboHeat = true;
   c.turboUpscale = true;
@@ -35,16 +37,16 @@ void testPureConfigHelpers() {
   const Config turbo = makeTurboConfig();
   assert(hasActiveFeatures(turbo));
   const std::string desc = describeActiveFeatures(turbo);
-  for (auto expected : {"gl-turbo", "boost", "measure", "uncapFps", "turboCap=60",
+  for (auto expected : {"gl-turbo", "boost", "measure", "uncapFps", "customShaders", "turboCap=60",
                         "turboHeat", "turboUpscale", "turboFoveation", "turboInvalidate"}) {
     assert(desc.find(expected) != std::string::npos);
   }
 
   const Config safe = makeSafeConfig(turbo);
   assert(!hasActiveFeatures(safe));
-  assert(safe.renderer == RendererMode::Vulkan && safe.vulkanStrict);
+  assert(safe.renderer == RendererMode::Vulkan && !safe.strictVulkan);
   assert(!safe.boostEnabled);
-  assert(!safe.measure && !safe.uncapFps);
+  assert(!safe.measure && !safe.uncapFps && !safe.customShaders);
   assert(safe.turboCap == "off");
   assert(!safe.turboHeat && !safe.turboUpscale && !safe.turboFoveation && !safe.turboInvalidate);
   assert(safe.renderScale == 65 && safe.vulkanMaxTier == 2);
@@ -68,6 +70,9 @@ void testPureConfigHelpers() {
   }
   {
     Config c = safe; c.uncapFps = true; assert(hasActiveFeatures(c));
+  }
+  {
+    Config c = safe; c.customShaders = true; assert(hasActiveFeatures(c));
   }
   {
     Config c = safe; c.turboCap = "display"; assert(hasActiveFeatures(c));
@@ -172,7 +177,7 @@ void testMarkerAndSafeModeLifecycle() {
   assert(s3.active && s3.canRestore && !s3.watchdogTriggered);
   assert(s3.reason.find("gl-turbo") != std::string::npos);
   assert(!hasActiveFeatures(loaded));
-  assert(loaded.renderer == RendererMode::Vulkan && loaded.vulkanStrict && !loaded.boostEnabled && !loaded.measure);
+  assert(loaded.renderer == RendererMode::Vulkan && !loaded.strictVulkan && !loaded.boostEnabled && !loaded.measure);
 
   // config.json is now reset to safe settings; previous.json has the turbo config.
   const Config diskCfg = loadConfigFile(configPath);
@@ -464,10 +469,38 @@ void testWatchdogRunner() {
 
 }  // namespace
 
+void testCrashLoopEndsOnGl() {
+  using adapter::VulkanGuard;
+  const fs::path root = "scripts/.build/safemode-loop";
+  fs::remove_all(root);
+  VulkanGuard::build = "test";
+  const fs::path data = root / "data", config = root / "config" / "config.json";
+  const VulkanGuard guard(data);
+  Config cfg;
+  safeModeOnLoad(cfg, config, data);  // launch 1 dies: its marker stays
+  assert(!guard.blocked());
+  safeModeOnLoad(cfg, config, data);  // launch 2 is the one retry, and dies too
+  assert(!guard.blocked());
+  safeModeOnLoad(cfg, config, data);  // launch 3
+  assert(guard.blocked());
+  clearLaunchMarker(data);
+  safeModeOnLoad(cfg, config, data);  // healthy GL launch keeps OpenGL
+  assert(guard.blocked());
+
+  guard.reset();
+  Config gl;
+  gl.renderer = RendererMode::Gl;
+  writeLaunchMarker(data, gl, false);  // a crash on GL says nothing about Vulkan
+  safeModeOnLoad(cfg, config, data);
+  assert(guard.failures() == 0);
+  std::cout << "[PASS] crash loop falls back to OpenGL after one retry\n";
+}
+
 int main() {
   testPureConfigHelpers();
   testMarkerFormatAndBanner();
   testMarkerAndSafeModeLifecycle();
+  testCrashLoopEndsOnGl();
   testWatchdogTracker();
   testWatchdogRunner();
   std::cout << "[PASS] Safe mode marker, config reset/restore, watchdog tracker and runner\n";

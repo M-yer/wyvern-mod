@@ -30,7 +30,7 @@ void testConfigParsing() {
   {
     Config c = parseConfigJson("{}", &warn);
     CHECK(c.renderer == RendererMode::Vulkan);
-    CHECK(!c.showFps && c.vulkanStrict && !c.measure && !c.uncapFps && c.turboCap == "off" && !c.turboHeat && !c.turboUpscale && !c.turboFoveation && !c.turboInvalidate);
+    CHECK(!c.showFps && !c.strictVulkan && !c.measure && !c.uncapFps && c.turboCap == "off" && !c.turboHeat && !c.turboUpscale && !c.turboFoveation && !c.turboInvalidate);
     CHECK(c.logFirstCallsPerSlot == 3);
     CHECK(c.readFrameItemCount == false);
     CHECK(warn.empty());
@@ -47,12 +47,12 @@ void testConfigParsing() {
     CHECK(warn.empty());
   }
   {
-    Config c = parseConfigJson(R"({"renderer":"VULKAN","logFirstCallsPerSlot":999,"vulkanMaxTier":2,"boost":false,"vulkanStrict":false})", &warn);
+    Config c = parseConfigJson(R"({"renderer":"VULKAN","logFirstCallsPerSlot":999,"vulkanMaxTier":2,"boost":false,"strictVulkan":false})", &warn);
     CHECK(c.renderer == RendererMode::Vulkan);
     CHECK(c.logFirstCallsPerSlot == 64);  // clamped
     CHECK(c.vulkanMaxTier == 2);
     CHECK(c.boostEnabled == false);
-    CHECK(!c.vulkanStrict);
+    CHECK(!c.strictVulkan);
     CHECK(c.readFrameItemCount == false);
     CHECK(warn.empty());
   }

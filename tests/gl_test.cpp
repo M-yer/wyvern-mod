@@ -222,7 +222,7 @@ int main() {
   // of measuredSubmit/measuredFlip and require it to be inert.
   {
     Config def;
-    assert(def.renderer == RendererMode::Vulkan && def.vulkanStrict && def.boostEnabled && !def.measure);
+    assert(def.renderer == RendererMode::Vulkan && !def.strictVulkan && def.boostEnabled && !def.measure);
     assert(def.renderScale == 100 && def.sharpening == 0);
     assert(!def.turboHeat && !def.turboUpscale && !def.turboFoveation && !def.turboInvalidate && def.turboCap == "off");
     metrics::reset(def.measure);

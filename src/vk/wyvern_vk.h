@@ -211,7 +211,8 @@ bool wyvern_vk_submit_views(bgfx::RendererContextI *ctx,
                             uint32_t numViews,
                             bool clearOnly,
                             const float fallbackClearRgba[4],
-                            uint32_t *outDrawsExecuted = nullptr);
+                            uint32_t *outDrawsExecuted = nullptr,
+                            uint32_t sceneWidth = 0, uint32_t sceneHeight = 0);
 
 // A skipped or retired frame is not an error. Only a queued image sets presented.
 bool wyvern_vk_present(bgfx::RendererContextI *ctx, bool *presented = nullptr);
@@ -242,6 +243,7 @@ struct WyvernDrawStats {
   uint32_t syncWaits = 0, stagingUploads = 0, deferredDestroys = 0;
   uint32_t descCacheHits = 0, bindSkips = 0;
   uint32_t bufWaits = 0, bufStaged = 0;  // GPU waits in buffer updates / updates staged instead
+  uint32_t memAllocs = 0, memAllocLimit = 0;  // live VkDeviceMemory objects / the driver's cap
 };
 WyvernDrawStats wyvern_vk_take_draw_stats(bgfx::RendererContextI *ctx);
 
