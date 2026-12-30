@@ -240,6 +240,7 @@ void wyvern_vk_register_rd_vertex_layout(bgfx::RendererContextI *ctx, uint16_t h
 // Interval counts. Pipeline failures are a subset of rejected draws.
 struct WyvernDrawStats {
   uint32_t empty = 0, clipped = 0, pipeline = 0, rejected = 0;
+  uint32_t pink = 0; // texture reads of the game's own magenta "missing texture" placeholder
   uint32_t renderPasses = 0, passesMerged = 0;
   uint32_t syncWaits = 0, stagingUploads = 0, deferredDestroys = 0;
   uint32_t descCacheHits = 0, bindSkips = 0;

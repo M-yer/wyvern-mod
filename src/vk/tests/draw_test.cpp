@@ -604,6 +604,18 @@ void main() { gl_FragColor = texture(s_tex, vec2(0.5)); }
   CHECK(batchStats.passesMerged == 16);  // 16 consecutive views merged
   CHECK(batchStats.descCacheHits >= 16);
   CHECK(batchStats.bindSkips >= 16);
+  CHECK(batchStats.pink == 0);
+
+  // The game's magenta placeholder is counted, and a real update clears the mark.
+  uint8_t magenta[64];
+  for (unsigned i = 0; i < 64; ++i) magenta[i] = i % 4 == 1 ? 0 : 255;
+  bgfx::Memory magentaMem{magenta, sizeof(magenta)};
+  ctx->updateTexture({60}, 0, 0, r, 0, 1, 16, &magentaMem);
+  CHECK(wyvern_vk_submit_views(ctx, views, 1, false, nullptr, &executed) && executed == 1);
+  CHECK(wyvern_vk_take_draw_stats(ctx).pink == 1);
+  ctx->updateTexture({60}, 0, 0, r, 0, 1, 16, &blueMem);
+  CHECK(wyvern_vk_submit_views(ctx, views, 1, false, nullptr, &executed) && executed == 1);
+  CHECK(wyvern_vk_take_draw_stats(ctx).pink == 0);
 
   // Verify updated texture actually rendered blue into FBO 61.
   uint8_t out[64]{};

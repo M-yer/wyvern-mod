@@ -497,6 +497,7 @@ struct TextureResource {
   bool depthValid = false;
   bool stencilValid = false;
   bool vertexSampled = false;
+  bool placeholder = false; // solid magenta: the game could not provide the real texture
   bool external = false;
   uintptr_t externalPtr = 0;
 };
@@ -3424,6 +3425,14 @@ public:
     programs_.erase(it);
   }
 
+  static bool solidMagenta(const TextureResource &t, const uint8_t *data, size_t bytes) {
+    // 66/67 = BGRA8/RGBA8; magenta reads the same in both. Real textures leave on the first texel.
+    if ((t.bgfxFormat != 66 && t.bgfxFormat != 67) || bytes < 4) return false;
+    for (size_t i = 0; i + 4 <= bytes; i += 4)
+      if (data[i] != 255 || data[i + 1] != 0 || data[i + 2] != 255 || data[i + 3] != 255) return false;
+    return true;
+  }
+
   // RenderDragon TEX containers and offscreen framebuffers.
   void *createTexture(bgfx::TextureHandle _handle, const bgfx::Memory *_mem, uint64_t _flags,
                       uint8_t _skip) override {
@@ -3519,6 +3528,7 @@ public:
       }
     }
     auto &made = textures_[_handle.idx];
+    if (pixelData) made.placeholder = solidMagenta(made, pixelData, pixelSize);
     fillMissingMips(made, 0, made.depth > 1 ? 1 : made.numLayers);
     return nullptr;
   }
@@ -3535,6 +3545,8 @@ public:
         !upload(t, mem->data, mem->size, mip, layer, r.m_x, r.m_y, t.depth > 1 ? z : 0, r.m_width, r.m_height,
                 std::max<unsigned>(1, depth), pitch))
       reject("invalid texture update");
+    else if (!mip)
+      t.placeholder = r.m_width == t.width && r.m_height == t.height && solidMagenta(t, mem->data, mem->size);
   }
 
   void updateTextureEnd() override {}
@@ -6617,6 +6629,12 @@ private:
           auto &tex = resource && resource->type == 3 && it != textures_.end() && it->second.view ? it->second
                                                                                                   : fallbackTex_;
           tex.lastUse = nextSerial_;
+          if (tex.placeholder && !drawStats_.pink++ && !pinkLogged_) {
+            pinkLogged_ = true;
+            logInfo("the game drew its pink missing-texture placeholder: texture " + std::to_string(resource->handle) +
+                    " (" + std::to_string(tex.width) + "x" + std::to_string(tex.height) + "), program " +
+                    std::to_string(draw.program) + ", slot " + std::to_string(slot));
+          }
           uint32_t flags = resource ? resource->flags : 0;
           if (hasSepSampler && slot < 32)
             for (unsigned j = 0; j < draw.numBindings; ++j) {
@@ -7540,6 +7558,7 @@ private:
   FlatHandleTable<BufferResource> vertexBuffers_;
   FlatHandleTable<BufferResource> storageBuffers_;
   FlatHandleTable<TextureResource> textures_;
+  bool pinkLogged_ = false;
   std::unordered_map<uint16_t, OffscreenFbResource> offscreenFbs_;
   FlatHandleTable<UniformResource> uniforms_;
   std::unordered_map<std::string, uint32_t> uniformNameToGroup_;

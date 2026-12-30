@@ -408,7 +408,7 @@ struct VulkanAdapterObject {
     wyvern::logInfo(
         "vk-stats (%lldms): mode=%s frames=%llu submits=%llu draws_walked=%llu draws_exec=%llu "
         "res[vb=%zu ib=%zu ssbo=%zu sh=%zu prog=%zu tex=%zu fb=%zu u=%zu] scache[hit=%llu miss=%llu] "
-        "empty=%u clipped=%u rejected=%u pipeline_failures=%u offscreen_views=%llu "
+        "empty=%u clipped=%u rejected=%u pink=%u pipeline_failures=%u offscreen_views=%llu "
         "occl_query=%llu occl_cond=%llu walk_skipped=%llu "
         "opt[rp=%u merged=%u sync=%u stg_up=%u def_del=%u desc_hit=%u bind_skip=%u buf_wait=%u buf_stg=%u] mem[allocs=%u/%u] "
         "ms/frame[fence=%.2f acquire=%.2f present=%.2f cpu=%.2f] pipes[new=%u ms=%.1f] thermal=%d",
@@ -421,7 +421,7 @@ struct VulkanAdapterObject {
         rc.vertexBuffers, rc.indexBuffers, rc.storageBuffers, rc.shaders, rc.programs,
         rc.textures, rc.frameBuffers, rc.uniforms,
         static_cast<unsigned long long>(sc.hits), static_cast<unsigned long long>(sc.misses),
-        drops.empty, drops.clipped, drops.rejected, drops.pipeline,
+        drops.empty, drops.clipped, drops.rejected, drops.pink, drops.pipeline,
         static_cast<unsigned long long>(periodOffscreenViews),
         static_cast<unsigned long long>(periodQueryDraws),
         static_cast<unsigned long long>(periodConditionalDraws),
